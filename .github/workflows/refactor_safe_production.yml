@@ -2,8 +2,17 @@ name: ETF Analyst Report - Production
 
 on:
   workflow_dispatch:
+    inputs:
+      skip_if_delivered:
+        description: "Skip if a production report already succeeded for the current trading session"
+        type: boolean
+        required: false
+        default: false
   schedule:
-    - cron: "15 16 * * 1-5"
+    # Off-quarter-hour minute reduces GitHub Actions scheduler queue contention.
+    # For guaranteed punctuality, trigger workflow_dispatch from an external cron;
+    # this built-in schedule acts as an automatic deduplicated backup.
+    - cron: "17 16 * * 1-5"
       timezone: "America/Toronto"
 
 # Share a serialization lock with the legacy manual workflow. Two runs may
@@ -13,10 +22,61 @@ concurrency:
   cancel-in-progress: false
 
 permissions:
+  actions: read
   contents: write
 
 jobs:
+  preflight-dedup:
+    runs-on: ubuntu-latest
+    outputs:
+      should_run: ${{ steps.check.outputs.should_run }}
+    steps:
+      - name: Check whether current session was already delivered
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          SKIP_IF_DELIVERED: ${{ inputs.skip_if_delivered }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" != "schedule" ] && [ "$SKIP_IF_DELIVERED" != "true" ]; then
+            echo "Manual dispatch requested; running unconditionally."
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          dow="$(TZ=America/Toronto date +%u)"
+          hour="$(TZ=America/Toronto date +%-H)"
+          if [ "$dow" -le 5 ] && [ "$hour" -ge 16 ]; then
+            cutoff_epoch="$(TZ=America/Toronto date -d 'today 12:00' +'%s')"
+          elif [ "$dow" -eq 6 ]; then
+            cutoff_epoch="$(TZ=America/Toronto date -d 'yesterday 12:00' +'%s')"
+          elif [ "$dow" -eq 7 ]; then
+            cutoff_epoch="$(TZ=America/Toronto date -d '2 days ago 12:00' +'%s')"
+          elif [ "$dow" -eq 1 ] && [ "$hour" -lt 16 ]; then
+            cutoff_epoch="$(TZ=America/Toronto date -d '3 days ago 12:00' +'%s')"
+          else
+            cutoff_epoch="$(TZ=America/Toronto date -d 'yesterday 12:00' +'%s')"
+          fi
+          cutoff="$(date -u -d "@$cutoff_epoch" +'%Y-%m-%dT%H:%M:%SZ')"
+          echo "Checking successful production runs created since $cutoff (Toronto dow=$dow hour=$hour)"
+
+          success_count="$(
+            gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/refactor_safe_production.yml/runs?status=success&per_page=100" \
+              --jq "[.workflow_runs[] | select(.id != ${GITHUB_RUN_ID} and .created_at >= \"$cutoff\")] | length"
+          )"
+          if [ "$success_count" -gt 0 ]; then
+            echo "Production delivery already succeeded for this trading session ($success_count run(s)). Skipping duplicate."
+            echo "should_run=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "No successful delivery yet for this trading session. Proceeding."
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+          fi
+
   run-production:
+    needs: preflight-dedup
+    if: needs.preflight-dedup.outputs.should_run == 'true'
     runs-on: ubuntu-latest
 
     steps:
@@ -30,6 +90,14 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+          cache: "pip"
+          cache-dependency-path: requirements.txt
+
+      - name: Cache Playwright Chromium
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('requirements.txt') }}
 
       - name: Install dependencies
         run: |
@@ -55,6 +123,17 @@ jobs:
         env:
           FMP_API_KEY: ${{ secrets.FMP_API_KEY }}
         run: python -u etf_analyst_report_complete.py
+
+      - name: Upload failure debug artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ETF-analyst-report-failure-debug-${{ github.run_id }}
+          path: |
+            etf_analyst_target_outputs/*_debug/**
+            etf_analyst_target_outputs/*.json
+          if-no-files-found: ignore
+          retention-days: 7
 
       - name: Commit main PE history (fail on conflict)
         run: |
@@ -102,4 +181,5 @@ jobs:
           EMAIL_FROM: pianissix7mo@gmail.com
           EMAIL_TO: mofeiwang@hotmail.com,mofeiwang@yahoo.ca
         run: python send_etf_report_email.py
+
 

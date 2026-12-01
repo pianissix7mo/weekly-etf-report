@@ -11,7 +11,7 @@ from time import sleep
 import yfinance as yf
 
 from etf_report.errors import ReportIncompleteError
-from etf_report.prices import expected_completed_session_date, fetch_dated_close
+from etf_report.prices import expected_completed_session_date, fetch_dated_close, prime_yfinance_tz_cache
 from etf_report.yahoo import YAHOO_SESSION
 
 # Highly liquid US symbols plus a Toronto-listed ETF check both exchanges.
@@ -20,6 +20,7 @@ PROBE_SYMBOLS = ("QQQ", "NVDA", "AAPL", "TECH.TO")
 
 def check_quote_freshness(symbols=PROBE_SYMBOLS):
     """Return human-readable issues for quotes missing a verified dated close."""
+    prime_yfinance_tz_cache(symbols)
     issues = []
     for symbol in symbols:
         expected = expected_completed_session_date(symbol)

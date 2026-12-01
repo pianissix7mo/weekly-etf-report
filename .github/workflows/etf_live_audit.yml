@@ -31,6 +31,13 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+          cache: "pip"
+          cache-dependency-path: requirements.txt
+      - name: Cache Playwright Chromium
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('requirements.txt') }}
       - name: Install dependencies
         run: |
           python -m pip install -r requirements.txt
@@ -50,6 +57,16 @@ jobs:
         env:
           FMP_API_KEY: ${{ secrets.FMP_API_KEY }}
         run: python -u etf_analyst_report_complete.py
+      - name: Upload failure debug artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ETF-live-audit-failure-debug-${{ github.run_id }}
+          path: |
+            etf_analyst_target_outputs/*_debug/**
+            etf_analyst_target_outputs/*.json
+          if-no-files-found: ignore
+          retention-days: 7
       - name: Publish audit-only workbook
         uses: actions/upload-artifact@v4
         with:

@@ -24,9 +24,27 @@ INVESCO_OFFICIAL_PAGE_URLS = {
     "SPMO": "https://www.invesco.com/us/en/financial-products/etfs/invesco-sp-500-momentum-etf.html",
 }
 
+INVESCO_HOLDINGS_API_URLS = {
+    "QQQ": [
+        "https://dng-api.invesco.com/cache/v1/accounts/en_US/shareclasses/46090E103/holdings/fund?idType=cusip&productType=ETF",
+        "https://dng-api.invesco.com/cache/v1/accounts/en_US/shareclasses/QQQ/holdings/fund?idType=ticker&interval=monthly&productType=ETF",
+    ],
+    "SPMO": [
+        "https://dng-api.invesco.com/cache/v1/accounts/en_US/shareclasses/46138E339/holdings/fund?idType=cusip&productType=ETF",
+    ],
+}
+
 ETF_CONFIG = {
-    "SPMO": {"issuer": "Invesco official page browser-captured holdings API", "url": INVESCO_OFFICIAL_PAGE_URLS["SPMO"]},
-    "QQQ": {"issuer": "Invesco official page browser-captured holdings API", "url": INVESCO_OFFICIAL_PAGE_URLS["QQQ"]},
+    "SPMO": {
+        "issuer": "Invesco official holdings API (page fallback)",
+        "url": INVESCO_OFFICIAL_PAGE_URLS["SPMO"],
+        "api_urls": INVESCO_HOLDINGS_API_URLS["SPMO"],
+    },
+    "QQQ": {
+        "issuer": "Invesco official holdings API (page fallback)",
+        "url": INVESCO_OFFICIAL_PAGE_URLS["QQQ"],
+        "api_urls": INVESCO_HOLDINGS_API_URLS["QQQ"],
+    },
     "MAGS": {
         "issuer": "Roundhill live holdings",
         "url": "https://www.roundhillinvestments.com/etf/mags/",

@@ -62,6 +62,43 @@ def expected_completed_session_date(symbol, now=None):
     return completed.index[-1].strftime("%Y-%m-%d") if not completed.empty else None
 
 
+def exchange_timezone_name(symbol, now=None):
+    """Return the IANA exchange timezone name for symbols with a known calendar."""
+    name = str(symbol).upper().strip()
+    market = next((spec for suffix, spec in _MARKETS.items() if name.endswith(suffix)), None)
+    if market is None:
+        if not is_us_quote(name) and name != "^VIX":
+            return None
+        market = ("XNYS", 5)
+    calendar_name, _ = market
+    moment = pd.Timestamp.now(tz="UTC") if now is None else pd.Timestamp(now)
+    return str(_calendar(calendar_name, moment.year).tz)
+
+
+def prime_yfinance_tz_cache(symbols):
+    """Pre-seed yfinance's local timezone cache so fresh runners avoid extra 1d chart lookups."""
+    try:
+        import yfinance as yf
+        tz_cache = yf.cache.get_tz_cache()
+    except Exception:
+        return 0
+    primed = 0
+    for raw in symbols:
+        symbol = str(raw or "").strip().upper()
+        if not symbol:
+            continue
+        try:
+            if tz_cache.lookup(symbol) is not None:
+                continue
+            tz_name = exchange_timezone_name(symbol)
+            if tz_name:
+                tz_cache.store(symbol, tz_name)
+                primed += 1
+        except Exception:
+            continue
+    return primed
+
+
 def expected_us_close_date(now=None):
     """Backwards-compatible US session helper."""
     return expected_completed_session_date("NVDA", now=now)

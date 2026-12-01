@@ -1,10 +1,12 @@
 name: ETF Analyst Report - Next Morning Recovery
 
-# After a failed trading-day production, retry after Yahoo's overnight update.
+# After a failed trading-day production, retry after overnight provider updates.
 on:
   workflow_dispatch:
   schedule:
-    - cron: "30 8 * * 2-6"
+    # Off-peak minute and earlier hour so even multi-hour GitHub cron delays
+    # complete before the next trading session's 16:00 close.
+    - cron: "13 7 * * 2-6"
       timezone: "America/Toronto"
 
 permissions:
@@ -19,17 +21,28 @@ jobs:
   check-and-recover:
     runs-on: ubuntu-latest
     steps:
-      - name: Verify no successful afternoon or evening production delivery
+      - name: Verify no successful delivery for the latest completed session
         id: check
         env:
           GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
           set -euo pipefail
-          # Exclude yesterday's MORNING recovery (for the prior session).
-          cutoff_epoch="$(TZ=America/Toronto date -d 'yesterday 12:00' +'%s')"
+          dow="$(TZ=America/Toronto date +%u)"
+          hour="$(TZ=America/Toronto date +%-H)"
+          if [ "$dow" -le 5 ] && [ "$hour" -ge 16 ]; then
+            cutoff_epoch="$(TZ=America/Toronto date -d 'today 12:00' +'%s')"
+          elif [ "$dow" -eq 6 ]; then
+            cutoff_epoch="$(TZ=America/Toronto date -d 'yesterday 12:00' +'%s')"
+          elif [ "$dow" -eq 7 ]; then
+            cutoff_epoch="$(TZ=America/Toronto date -d '2 days ago 12:00' +'%s')"
+          elif [ "$dow" -eq 1 ] && [ "$hour" -lt 16 ]; then
+            cutoff_epoch="$(TZ=America/Toronto date -d '3 days ago 12:00' +'%s')"
+          else
+            cutoff_epoch="$(TZ=America/Toronto date -d 'yesterday 12:00' +'%s')"
+          fi
           cutoff="$(date -u -d "@$cutoff_epoch" +'%Y-%m-%dT%H:%M:%SZ')"
-          echo "Checking successful production runs created since $cutoff"
+          echo "Checking successful production runs created since $cutoff (Toronto dow=$dow hour=$hour)"
           success_count="$(
             gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/refactor_safe_production.yml/runs?status=success&per_page=100" \
               --jq "[.workflow_runs[] | select(.created_at >= \"$cutoff\")] | length"
@@ -38,7 +51,7 @@ jobs:
             echo "Production delivery already succeeded. No duplicate report."
             echo "should_recover=false" >> "$GITHUB_OUTPUT"
           else
-            echo "No successful delivery after yesterday noon. Requesting recovery."
+            echo "No successful delivery for the current session window. Requesting recovery."
             echo "should_recover=true" >> "$GITHUB_OUTPUT"
           fi
 
@@ -48,5 +61,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          gh api -X POST "repos/${GITHUB_REPOSITORY}/actions/workflows/refactor_safe_production.yml/dispatches" -f ref=main
+          gh api -X POST "repos/${GITHUB_REPOSITORY}/actions/workflows/refactor_safe_production.yml/dispatches" \
+            -f ref=main \
+            -f "inputs[skip_if_delivered]=true"
           echo "Recovery requested; it will still fail closed if Yahoo remains stale."
