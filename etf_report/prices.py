@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import re
 from functools import lru_cache
+from threading import Lock
 
 import exchange_calendars as calendars
 import numpy as np
@@ -33,10 +34,23 @@ _MARKETS = {
     ".L": ("XLON", 10),
 }
 
+# exchange_calendars (notably KoreanHoliday._computed_holidays) mutates shared
+# pandas Series state during calendar construction and is not thread-safe.
+_CALENDAR_LOCK = Lock()
+_CALENDAR_CACHE = {}
 
-@lru_cache(maxsize=32)
+
 def _calendar(name, year):
-    return calendars.get_calendar(name, start=f"{year - 1}-01-01", end=f"{year + 1}-12-31")
+    key = (name, year)
+    cal = _CALENDAR_CACHE.get(key)
+    if cal is not None:
+        return cal
+    with _CALENDAR_LOCK:
+        cal = _CALENDAR_CACHE.get(key)
+        if cal is None:
+            cal = calendars.get_calendar(name, start=f"{year - 1}-01-01", end=f"{year + 1}-12-31")
+            _CALENDAR_CACHE[key] = cal
+        return cal
 
 
 @lru_cache(maxsize=128)
@@ -136,11 +150,107 @@ def parse_dated_close(history, required=None):
 
 
 
-def resolve_dated_close(symbol, history, required):
+def _expected_session_close_timestamp(symbol, required):
+    """Return the exchange-local scheduled regular close timestamp for `required`, or None."""
+    if not required:
+        return None
+    name = str(symbol).upper().strip()
+    market = next((spec for suffix, spec in _MARKETS.items() if name.endswith(suffix)), None)
+    if market is None:
+        if not is_us_quote(name) and name != "^VIX":
+            return None
+        market = ("XNYS", 5)
+    calendar_name, _ = market
+    try:
+        day = pd.Timestamp(required)
+        cal = _calendar(calendar_name, day.year)
+        if day not in cal.schedule.index:
+            return None
+        close_ts = cal.schedule.loc[day, "close"]
+        return close_ts.tz_localize(cal.tz) if close_ts.tzinfo is None else close_ts.tz_convert(cal.tz)
+    except Exception:
+        return None
+
+
+def _extract_history_column(history, col_name):
+    target = col_name.lower()
+    if isinstance(history.columns, pd.MultiIndex):
+        columns = [c for c in history.columns if str(c[0]).lower() == target]
+        return history[columns[0]] if columns else None
+    for c in history.columns:
+        if str(c).lower() == target:
+            return history[c]
+    return None
+
+
+def parse_verified_metadata_close(symbol, history, meta, required):
+    """Recover a verified post-close price from Yahoo chart metadata ONLY when:
+    1) `history` already has a candle dated `required` whose Close is NaN/missing
+       (e.g., Yahoo's KRX/TSE midnight rollover glitch where OHLCV exists with Close=null),
+    2) `meta.symbol` matches `symbol`,
+    3) `meta.regularMarketTime` is on `required` AND at/after the official exchange close,
+    4) `meta.regularMarketPrice` is positive and within the candle's [Low, High] range.
+    """
+    if not required or not isinstance(meta, dict) or history is None or history.empty:
+        return None, None, None
+    meta_symbol = meta.get("symbol")
+    if not isinstance(meta_symbol, str) or meta_symbol.strip().upper() != str(symbol).strip().upper():
+        return None, None, None
+    raw_price = meta.get("regularMarketPrice")
+    raw_time = meta.get("regularMarketTime")
+    if isinstance(raw_price, bool) or not isinstance(raw_price, (int, float)):
+        return None, None, None
+    price = float(raw_price)
+    if not np.isfinite(price) or price <= 0:
+        return None, None, None
+    if isinstance(raw_time, bool) or not isinstance(raw_time, (int, float)):
+        return None, None, None
+
+    scheduled_close = _expected_session_close_timestamp(symbol, required)
+    if scheduled_close is None:
+        return None, None, None
+    try:
+        rmt = pd.Timestamp(raw_time, unit="s", tz="UTC").tz_convert(scheduled_close.tz)
+    except Exception:
+        return None, None, None
+    if rmt.strftime("%Y-%m-%d") != required or rmt < scheduled_close:
+        return None, None, None
+
+    matching_idx = [
+        idx for idx in history.index
+        if pd.Timestamp(idx).strftime("%Y-%m-%d") == required
+    ]
+    if len(matching_idx) != 1:
+        return None, None, None
+    bar_idx = matching_idx[0]
+
+    close_col = _extract_history_column(history, "Close")
+    if close_col is not None:
+        bar_close = pd.to_numeric(pd.Series([close_col.loc[bar_idx]]), errors="coerce").iloc[0]
+        if pd.notna(bar_close) and np.isfinite(bar_close) and bar_close > 0:
+            return None, None, None
+
+    low_col = _extract_history_column(history, "Low")
+    high_col = _extract_history_column(history, "High")
+    if low_col is not None and high_col is not None:
+        bar_low = pd.to_numeric(pd.Series([low_col.loc[bar_idx]]), errors="coerce").iloc[0]
+        bar_high = pd.to_numeric(pd.Series([high_col.loc[bar_idx]]), errors="coerce").iloc[0]
+        if pd.notna(bar_low) and pd.notna(bar_high) and np.isfinite(bar_low) and np.isfinite(bar_high) and bar_low > 0 and bar_high >= bar_low:
+            if not (bar_low * (1 - 1e-6) <= price <= bar_high * (1 + 1e-6)):
+                return None, None, None
+
+    return price, required, "Yahoo daily chart metadata (post-close)"
+
+
+def resolve_dated_close(symbol, history, required, meta=None):
     """Return a verified close, the observed session and provenance."""
     price, day = parse_dated_close(history, required=required)
     if price is not None and required is not None:
         return price, day, "Yahoo daily chart"
+    if required is not None and meta is not None:
+        meta_price, meta_day, meta_source = parse_verified_metadata_close(symbol, history, meta, required)
+        if meta_price is not None:
+            return meta_price, meta_day, meta_source
     _, observed = parse_dated_close(history)
     if required:
         price = FMP.close(symbol, required)
@@ -152,15 +262,21 @@ def resolve_dated_close(symbol, history, required):
 
 def fetch_dated_close(ticker, symbol, now=None):
     required = expected_completed_session_date(symbol, now=now)
+    meta = None
     try:
         history = ticker.history(
             period="5d", interval="1d", auto_adjust=False, actions=False,
             raise_errors=True,
         )
+        if hasattr(ticker, "get_history_metadata"):
+            try:
+                meta = ticker.get_history_metadata()
+            except Exception:
+                meta = None
     except Exception as error:
         print(f"Yahoo daily close {symbol}: {type(error).__name__}")
         history = None
-    price, date, source = resolve_dated_close(symbol, history, required)
+    price, date, source = resolve_dated_close(symbol, history, required, meta=meta)
     if source:
         print(f"QUOTE {symbol}: session={date}, source={source}, retrieved={pd.Timestamp.now(tz='UTC').isoformat()}")
     return price, date

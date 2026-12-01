@@ -1733,6 +1733,46 @@ def _empty_yahoo_row(symbol, error=None):
     }
 
 
+def _safe_history_metadata(ticker):
+    getter = getattr(ticker, "get_history_metadata", None)
+    if not callable(getter):
+        return None
+    try:
+        meta = getter()
+        return meta if isinstance(meta, dict) else None
+    except Exception:
+        return None
+
+
+def _clean_unadjusted_close_series(hist):
+    """Return a timezone-naive Series of positive unadjusted Close prices from yfinance history."""
+    if hist is None or hist.empty:
+        return pd.Series(dtype=float)
+    if isinstance(hist.columns, pd.MultiIndex):
+        cols = [c for c in hist.columns if str(c[0]).lower() == "close"]
+        if not cols:
+            return pd.Series(dtype=float)
+        close = hist[cols[0]]
+    elif "Close" in hist.columns:
+        close = hist["Close"]
+    else:
+        return pd.Series(dtype=float)
+    close = pd.to_numeric(close, errors="coerce")
+    close = close[np.isfinite(close) & (close > 0)]
+    if close.empty:
+        return pd.Series(dtype=float)
+    idx = pd.to_datetime(close.index, errors="coerce")
+    try:
+        idx = idx.tz_localize(None)
+    except Exception:
+        try:
+            idx = idx.tz_convert(None)
+        except Exception:
+            pass
+    close.index = idx
+    return close[~close.index.isna() & ~close.index.duplicated(keep=False)].sort_index()
+
+
 def fetch_daily_prices(symbol, ticker, required):
     """Reuse one chart payload for the close, YTD and prior calendar year."""
     if required is None:
@@ -1742,15 +1782,18 @@ def fetch_daily_prices(symbol, ticker, required):
     start = (year_start - pd.DateOffset(years=1) - pd.Timedelta(days=21)).strftime("%Y-%m-%d")
     end = (day + pd.Timedelta(days=1)).strftime("%Y-%m-%d")
     history = None
+    history_meta = None
     issues = []
     try:
         history = ticker.history(start=start, end=end, auto_adjust=False, actions=False, raise_errors=True)
+        history_meta = _safe_history_metadata(ticker)
         if history is None or history.empty:
             issues.append("Yahoo history: empty response")
     except Exception as error:
         issues.append(f"Yahoo history: {type(error).__name__}")
 
     close_history = history
+    close_meta = history_meta
     short_history = None
     _, last_observed = parse_dated_close(history)
     if last_observed and parse_dated_close(history, required)[0] is None:
@@ -1761,15 +1804,19 @@ def fetch_daily_prices(symbol, ticker, required):
                 period="5d", interval="1d", auto_adjust=False, actions=False,
                 raise_errors=True,
             )
+            short_meta = _safe_history_metadata(ticker)
             if parse_dated_close(short, required)[0] is not None:
                 short_history = close_history = short
+                close_meta = short_meta or history_meta
             else:
+                if short_meta is not None:
+                    close_meta = short_meta
                 _, short_observed = parse_dated_close(short)
                 issues.append(f"Yahoo short window: observed={short_observed}, required={required}")
         except Exception as error:
             issues.append(f"Yahoo short window: {type(error).__name__}")
 
-    close, observed, price_source = resolve_dated_close(symbol, close_history, required)
+    close, observed, price_source = resolve_dated_close(symbol, close_history, required, meta=close_meta)
     if short_history is not None:
         price_source = "Yahoo short-window daily chart"
     if close is None:
@@ -1783,6 +1830,15 @@ def fetch_daily_prices(symbol, ticker, required):
                 adjusted.loc[overlap], recent_adjusted.loc[overlap], rtol=1e-6, atol=0):
             # Both windows must agree on the adjusted basis before appending.
             adjusted = pd.concat([adjusted, recent_adjusted.loc[[day]]]).sort_index()
+    if day not in adjusted and close is not None and price_source == "Yahoo daily chart metadata (post-close)":
+        # Append verified post-close unadjusted price only when the immediately preceding
+        # session's unadjusted Close and Adj Close match (no intervening split/dividend basis shift).
+        unadj = _clean_unadjusted_close_series(history).loc[:day]
+        if not adjusted.empty and not unadj.empty:
+            prev_day = adjusted.index[-1]
+            if prev_day < day and prev_day in unadj and np.isclose(
+                    adjusted.loc[prev_day], unadj.loc[prev_day], rtol=1e-6, atol=0):
+                adjusted = pd.concat([adjusted, pd.Series([close], index=[day])]).sort_index()
     source = "Yahoo dividend/split-adjusted chart"
     baselines = [
         pd.Timestamp(boundary) for year in (day.year - 1, day.year - 2)
@@ -2054,18 +2110,22 @@ def validate_yahoo_data_quality(df, summary, etf):
 
     failures = []
     production_etf = etf in ETFS
+    cfg = ETF_CONFIG.get(etf, {})
+    min_price = float(cfg.get("min_price_coverage", 0.90))
+    min_target = float(cfg.get("min_target_coverage", 0.75))
+    min_valuation = float(cfg.get("min_valuation_coverage", 0.75))
     if production_etf and not {"Yahoo Ticker", "Price Date"}.issubset(df.columns):
         failures.append("missing mandatory price date/ticker audit metadata")
     if production_etf:
         # A nominal 5% analyst-target or 1% PE coverage could previously
         # produce a complete-looking yet economically meaningless workbook.
-        if price_coverage < 0.90:
-            failures.append(f"price coverage {price_coverage:.1%} < 90%")
-        if target_coverage < 0.75:
-            failures.append(f"analyst-target coverage {target_coverage:.1%} < 75%")
-        if max(pe_coverage, forward_pe_coverage) < 0.75:
+        if price_coverage < min_price:
+            failures.append(f"price coverage {price_coverage:.1%} < {min_price:.0%}")
+        if target_coverage < min_target:
+            failures.append(f"analyst-target coverage {target_coverage:.1%} < {min_target:.0%}")
+        if max(pe_coverage, forward_pe_coverage) < min_valuation:
             failures.append(
-                "valuation coverage < 75% "
+                f"valuation coverage < {min_valuation:.0%} "
                 f"(trailing {pe_coverage:.1%}, forward {forward_pe_coverage:.1%})"
             )
     # Overall 75% coverage can hide a missing high-weight Alphabet/NVDA/etc.
@@ -2116,8 +2176,9 @@ def validate_yahoo_data_quality(df, summary, etf):
             missing = df.loc[missing_fresh_key, "Yahoo Ticker"].astype(str).tolist()
             print(f"WARNING {etf}: major holdings missing verified closes: {missing}; "
                   "excluded, not treated as current prices.")
-    if price_coverage < 0.50:
-        failures.append(f"price coverage {price_coverage:.1%} < 50%")
+    floor_price = min(0.50, min_price) if production_etf else 0.50
+    if price_coverage < floor_price:
+        failures.append(f"price coverage {price_coverage:.1%} < {floor_price:.0%}")
     if target_coverage < 0.05:
         failures.append(f"analyst-target coverage {target_coverage:.1%} < 5%")
     if max(pe_coverage, forward_pe_coverage) < 0.01:
@@ -2134,6 +2195,15 @@ def validate_yahoo_data_quality(df, summary, etf):
             + "; ".join(failures)
             + f". Yahoo-error rows={error_rows}/{len(df)}. "
             + "Refusing to write history or export/send a misleading report."
+        )
+
+    if production_etf and (
+        price_coverage < 0.90 or target_coverage < 0.75 or max(pe_coverage, forward_pe_coverage) < 0.75
+    ):
+        print(
+            f"WARNING {etf}: accepted under relaxed coverage thresholds "
+            f"(price={price_coverage:.1%}, targets={target_coverage:.1%}, "
+            f"PE={pe_coverage:.1%}, forward PE={forward_pe_coverage:.1%})"
         )
 
     print(

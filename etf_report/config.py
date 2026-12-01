@@ -65,6 +65,12 @@ ETF_CONFIG = {
         "min_total_weight": 90,
         "max_total_weight": 110,
         "weight_basis": "combined company exposure from stock positions and total return swaps",
+        # Concentrated Asian memory holdings (KRX/TSE/TWSE + private exposure) are prone
+        # to temporary overseas Yahoo close/valuation gaps; keep stale-price rejection strict
+        # while relaxing coverage floors so DRAM does not block the entire daily report.
+        "min_price_coverage": 0.25,
+        "min_target_coverage": 0.25,
+        "min_valuation_coverage": 0.25,
     },
     "TECH.TO": {
         "issuer": "Evolve ETFs",

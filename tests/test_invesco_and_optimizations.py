@@ -253,3 +253,126 @@ def test_roundhill_fast_html_path_avoids_slow_subprocess_fallback(monkeypatch):
     norm = pipeline.normalize_holdings(raw, "MAGS")
     assert len(norm) == 7
     assert norm["Weight"].sum() == pytest.approx(100.0, abs=0.1)
+
+
+def _krx_nan_close_history():
+    return pd.DataFrame(
+        {
+            "Open": [182500.0, 194100.0],
+            "High": [191700.0, 198700.0],
+            "Low": [181200.0, 189200.0],
+            "Close": [191700.0, float("nan")],
+            "Adj Close": [191700.0, float("nan")],
+        },
+        index=pd.DatetimeIndex(
+            [pd.Timestamp("2026-11-30", tz="Asia/Seoul"), pd.Timestamp("2026-12-01", tz="Asia/Seoul")]
+        ),
+    )
+
+
+def test_verified_metadata_close_recovers_krx_post_close_when_candle_close_is_nan():
+    hist = _krx_nan_close_history()
+    post_close_epoch = int(pd.Timestamp("2026-12-01 15:30:13", tz="Asia/Seoul").timestamp())
+    meta = {
+        "symbol": "005930.KS",
+        "regularMarketPrice": 193200.0,
+        "regularMarketTime": post_close_epoch,
+    }
+    price, day, source = prices.resolve_dated_close("005930.KS", hist, "2026-12-01", meta=meta)
+    assert price == pytest.approx(193200.0)
+    assert day == "2026-12-01"
+    assert source == "Yahoo daily chart metadata (post-close)"
+
+
+@pytest.mark.parametrize("bad_case", ["intraday", "wrong_day", "wrong_symbol", "out_of_range"])
+def test_verified_metadata_close_rejects_unverified_or_intraday_meta(monkeypatch, bad_case):
+    monkeypatch.setattr(prices.FMP, "close", lambda *_: None)
+    hist = _krx_nan_close_history()
+    meta = {
+        "symbol": "005930.KS",
+        "regularMarketPrice": 193200.0,
+        "regularMarketTime": int(pd.Timestamp("2026-12-01 15:30:13", tz="Asia/Seoul").timestamp()),
+    }
+    if bad_case == "intraday":
+        meta["regularMarketTime"] = int(pd.Timestamp("2026-12-01 14:00:00", tz="Asia/Seoul").timestamp())
+    elif bad_case == "wrong_day":
+        meta["regularMarketTime"] = int(pd.Timestamp("2026-11-30 15:30:13", tz="Asia/Seoul").timestamp())
+    elif bad_case == "wrong_symbol":
+        meta["symbol"] = "000660.KS"
+    elif bad_case == "out_of_range":
+        meta["regularMarketPrice"] = 250000.0
+
+    price, observed, source = prices.resolve_dated_close("005930.KS", hist, "2026-12-01", meta=meta)
+    assert price is None
+    assert observed == "2026-11-30"
+    assert source is None
+
+
+@pytest.mark.parametrize("prev_adjusted_matches", [True, False])
+def test_fetch_daily_prices_recovers_metadata_close_and_guards_adjusted_append(monkeypatch, prev_adjusted_matches):
+    hist = _krx_nan_close_history()
+    if not prev_adjusted_matches:
+        hist.iloc[0, hist.columns.get_loc("Adj Close")] = 180000.0
+
+    meta = {
+        "symbol": "005930.KS",
+        "regularMarketPrice": 193200.0,
+        "regularMarketTime": int(pd.Timestamp("2026-12-01 15:30:13", tz="Asia/Seoul").timestamp()),
+    }
+
+    class FakeTicker:
+        def history(self, **_kwargs):
+            return hist.copy()
+
+        def get_history_metadata(self):
+            return meta
+
+    monkeypatch.setattr(pipeline.FMP, "adjusted_history", lambda *_: pd.Series(dtype=float))
+    close, day, source, adjusted, _, _ = pipeline.fetch_daily_prices("005930.KS", FakeTicker(), "2026-12-01")
+    assert (close, day, source) == (193200.0, "2026-12-01", "Yahoo daily chart metadata (post-close)")
+    assert (pd.Timestamp("2026-12-01") in adjusted) is prev_adjusted_matches
+
+
+def test_dram_relaxed_quality_thresholds_allow_partial_coverage_but_block_stale_and_collapse(monkeypatch):
+    from etf_report.errors import ReportIncompleteError
+
+    monkeypatch.setattr(pipeline, "expected_completed_session_date", lambda *_: "2026-12-01")
+    partial_df = pd.DataFrame({
+        "ETF": ["DRAM", "DRAM"],
+        "Yahoo Ticker": ["MU", "005930.KS"],
+        "Weight Decimal": [0.38, 0.62],
+        "Current Price": [100.0, None],
+        "Price Date": ["2026-12-01", "2026-11-30"],
+        "Target Low": [90.0, None],
+        "Target Mean": [120.0, None],
+        "Target High": [150.0, None],
+    })
+    partial_summary = {"Covered Weight": 0.38, "PE Coverage Weight": 0.38, "Forward PE Coverage Weight": 0.38}
+
+    # DRAM allows 38% coverage (>= 25% relaxed floor), while QQQ remains strict (>= 90%).
+    pipeline.validate_yahoo_data_quality(partial_df, partial_summary, "DRAM")
+    with pytest.raises(ReportIncompleteError, match="price coverage 38.0% < 90%"):
+        pipeline.validate_yahoo_data_quality(partial_df, partial_summary, "QQQ")
+
+    # Complete collapse (< 25%) still fails closed even for DRAM.
+    collapsed_df = partial_df.copy()
+    collapsed_df["Weight Decimal"] = [0.15, 0.85]
+    collapsed_summary = {"Covered Weight": 0.15, "PE Coverage Weight": 0.15, "Forward PE Coverage Weight": 0.15}
+    with pytest.raises(ReportIncompleteError, match="price coverage 15.0% < 25%"):
+        pipeline.validate_yahoo_data_quality(collapsed_df, collapsed_summary, "DRAM")
+
+
+def test_exchange_calendar_lookup_is_thread_safe_for_concurrent_krx_workers():
+    from concurrent.futures import ThreadPoolExecutor
+
+    prices._CALENDAR_CACHE.pop(("XKRX", 2025), None)
+    prices._recent_sessions.cache_clear()
+
+    def lookup(symbol):
+        return prices.expected_completed_session_date(symbol, now="2025-12-31 23:00")
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(lookup, ["000660.KS", "005930.KS"]))
+    assert results == ["2025-12-30", "2025-12-30"]
+
+
