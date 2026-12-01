@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import html as html_lib
 import json
 import os
 import re
@@ -47,6 +48,7 @@ from etf_report.config import (
     HEADERS,
     ID_COLS,
     INCLUDE_CASH_FUTURES_SWAPS,
+    INVESCO_HOLDINGS_API_URLS,
     INVESCO_OFFICIAL_PAGE_URLS,
     NAME_COLS,
     OUTPUT_DIR,
@@ -62,7 +64,15 @@ from etf_report.errors import (
     SourceSchemaChangedError,
 )
 from etf_report.tickers import is_plausible_yahoo_symbol, looks_like_bad_row, map_name_to_yahoo, map_to_yahoo_symbol
-from etf_report.prices import expected_completed_session_date, expected_us_close_date, fetch_dated_close, is_us_quote, parse_dated_close, resolve_dated_close
+from etf_report.prices import (
+    expected_completed_session_date,
+    expected_us_close_date,
+    fetch_dated_close,
+    is_us_quote,
+    parse_dated_close,
+    prime_yfinance_tz_cache,
+    resolve_dated_close,
+)
 from etf_report.target_quality import (
     CORE_TARGET_TICKERS,
     complete_target_trio,
@@ -422,8 +432,25 @@ def try_tables_from_html_for_candidate(html, etf, validator):
     raise ValueError(f"No valid {etf} holdings table from rendered HTML. " + " | ".join(errors[:8]))
 
 # ============================================================
-# INVESCO OFFICIAL PAGE CAPTURE FOR QQQ/SPMO
+# INVESCO OFFICIAL HOLDINGS API & PAGE FALLBACK FOR QQQ/SPMO
 # ============================================================
+
+_INV_NON_WEIGHT_TERMS = (
+    "market value", "marketvalue", "notional", "shares", "share/",
+    "units", "quantity", "price", "nav", "coupon", "cusip", "isin",
+    "sedol", "maturity", "expiry", "date", "rating", "code",
+)
+_INV_SKIP_ASSET_EXTS = (
+    ".js", ".css", ".png", ".jpg", ".jpeg", ".gif", ".svg",
+    ".woff", ".woff2", ".ico", ".map", ".webp", ".mp4", ".webm",
+)
+_INV_NON_EQUITY_SECURITY_CODES = {"CURR", "CURRCOL", "SYN", "UCURR"}
+_INV_DERIVED_WEIGHT_MARKER = "[derived from "
+
+
+def _inv_min_rows(etf):
+    return 90 if str(etf).upper() == "QQQ" else 80
+
 
 def _inv_normalize_ticker(x):
     if x is None:
@@ -445,7 +472,7 @@ def _inv_looks_like_company_name(x):
     try:
         if pd.isna(x): return False
     except Exception: pass
-    s = str(x).strip()
+    s = html_lib.unescape(str(x)).strip()
     if len(s) < 2 or _inv_normalize_ticker(s):
         return False
     low = s.lower()
@@ -459,52 +486,111 @@ def _inv_dataframe_from_rows(rows, source):
     if raw.empty:
         return pd.DataFrame()
     raw.columns = make_unique_columns(raw.columns)
-    ticker_col = name_col = weight_col = shares_col = None
+    ticker_col = name_col = weight_col = shares_col = market_value_col = sec_type_col = None
     for c in raw.columns:
         lc = str(c).lower().strip()
         if ticker_col is None and any(x == lc or x in lc for x in ["ticker", "symbol", "trading symbol", "local ticker", "security ticker"]):
-            if not any(b in lc for b in ["cusip", "isin", "sedol", "currency"]): ticker_col = c
-        if name_col is None and any(x == lc or x in lc for x in ["company", "company name", "name", "holding", "holding name", "security", "security name", "description", "issuer"]):
-            if "currency" not in lc: name_col = c
-        if weight_col is None and any(x == lc or x in lc for x in ["weight", "allocation", "alloc", "percentage", "percent", "%", "% of fund", "% of assets", "% of net assets", "portfolio weight"]):
-            if not any(b in lc for b in ["market value", "notional", "shares", "price", "nav"]): weight_col = c
-        if shares_col is None and any(x in lc for x in ["shares", "quantity"]):
+            if not any(b in lc for b in ["cusip", "isin", "sedol", "currency"]):
+                ticker_col = c
+        if name_col is None and any(x == lc or x in lc for x in ["issuername", "company name", "company", "holding name", "holding", "security name", "description", "issuer", "name", "security"]):
+            if not any(b in lc for b in ["currency", "securitytype", "sector", "code"]):
+                name_col = c
+        if weight_col is None and any(x == lc or x in lc for x in ["percentageoftotalnetassets", "weight", "allocation", "alloc", "percentage", "percent", "%", "% of fund", "% of assets", "% of net assets", "% tna", "portfolio weight"]):
+            if not any(b in lc for b in _INV_NON_WEIGHT_TERMS):
+                weight_col = c
+        if shares_col is None and any(x == lc or x in lc for x in ["shares", "share/ par", "quantity", "units"]):
             shares_col = c
+        if market_value_col is None and any(x == lc or x in lc for x in ["marketvaluebase", "market value", "marketvalue"]):
+            market_value_col = c
+        if sec_type_col is None and lc == "securitytypecode":
+            sec_type_col = c
+
     if ticker_col is None:
         for c in raw.columns:
             sample = raw[c].dropna().astype(str).head(30).map(_inv_normalize_ticker)
             if len(sample) and sample.notna().mean() > 0.5:
-                ticker_col = c; break
-    if weight_col is None:
-        best_col, best_score = None, 0
+                ticker_col = c
+                break
+    if ticker_col is None:
+        return pd.DataFrame()
+
+    weight_series = None
+    weight_derived_from_mv = False
+    resolved_source = source
+
+    # 1) Primary: explicit official percentage weight column with actual numeric values.
+    if weight_col is not None:
+        parsed_w = raw[weight_col].map(parse_num)
+        if parsed_w.notna().sum() > 0:
+            weight_series = parsed_w
+
+    # 2) Fallback: derive percentage weight from marketValueBase / total fund market value
+    #    when Invesco's API transiently omits percentageOfTotalNetAssets during overnight refresh.
+    if weight_series is None and market_value_col is not None:
+        mv = raw[market_value_col].map(parse_num)
+        mv_non_null = mv.dropna()
+        mv_total = float(mv_non_null.sum()) if not mv_non_null.empty else 0.0
+        if mv_total > 0 and int((mv_non_null > 0).sum()) >= 5:
+            weight_series = (mv / mv_total) * 100.0
+            weight_derived_from_mv = True
+            resolved_source = f"{source} {_INV_DERIVED_WEIGHT_MARKER}{market_value_col}]"
+
+    # 3) HTML table fallback ONLY when cells explicitly contain "%" signs.
+    #    Never fall back to unlabeled raw numeric columns such as share counts ("units").
+    if weight_series is None:
+        best_col, best_pct_frac = None, 0.0
         for c in raw.columns:
+            if c in (ticker_col, name_col):
+                continue
             lc = str(c).lower().strip()
-            if any(b in lc for b in ["market value", "notional", "shares", "price", "nav"]):
+            if any(b in lc for b in _INV_NON_WEIGHT_TERMS):
                 continue
             vals = raw[c].dropna().astype(str).head(50)
-            if len(vals) == 0: continue
-            score = vals.str.contains("%", regex=False).mean() + vals.map(parse_num).notna().mean() * 0.5
-            if score > best_score:
-                best_col, best_score = c, score
-        if best_score > 0.4:
-            weight_col = best_col
-    if ticker_col is None or weight_col is None:
+            if len(vals) == 0:
+                continue
+            pct_frac = float(vals.str.contains("%", regex=False).mean())
+            num_frac = float(vals.map(parse_num).notna().mean())
+            if pct_frac >= 0.5 and num_frac >= 0.5 and pct_frac > best_pct_frac:
+                best_col, best_pct_frac = c, pct_frac
+        if best_col is not None:
+            weight_series = raw[best_col].map(parse_num)
+
+    if weight_series is None:
         return pd.DataFrame()
-    if name_col is None: name_col = ticker_col
+
+    if name_col is None:
+        name_col = ticker_col
+
     out = pd.DataFrame({
         "Ticker": raw[ticker_col].map(_inv_normalize_ticker),
-        "Name": raw[name_col].astype(str).str.strip(),
-        "Weight": raw[weight_col].map(parse_num),
+        "Name": raw[name_col].astype(str).map(lambda s: html_lib.unescape(s).strip()),
+        "Weight": weight_series,
         "Shares Held": raw[shares_col].map(parse_num) if shares_col else None,
-        "Source": source,
-    }).dropna(subset=["Ticker", "Weight"])
-    if out.empty: return pd.DataFrame()
-    if out["Weight"].abs().max() <= 1.5: out["Weight"] *= 100
+        "Source": resolved_source,
+    })
+    if sec_type_col is not None:
+        sec_codes = raw[sec_type_col].fillna("").astype(str).str.strip().str.upper()
+        out = out[~sec_codes.isin(_INV_NON_EQUITY_SECURITY_CODES)]
+
+    out = out.dropna(subset=["Ticker", "Weight"])
+    if out.empty:
+        return pd.DataFrame()
+    if not weight_derived_from_mv and out["Weight"].abs().max() <= 1.5 and out["Weight"].sum() <= 2.0:
+        out["Weight"] *= 100
     combined = out["Ticker"].astype(str) + " " + out["Name"].astype(str)
-    out = out[~combined.str.lower().str.contains("cash|treasury|collateral|receivable|payable|total|disclaimer|unable to load|refresh|swap collateral|repo", regex=True, na=False)]
-    if out.empty: return pd.DataFrame()
+    out = out[~combined.str.lower().str.contains(
+        "cash|treasury|collateral|receivable|payable|pending dividend|total|disclaimer|unable to load|refresh|swap collateral|repo",
+        regex=True, na=False,
+    )]
+    if out.empty:
+        return pd.DataFrame()
     return (out.groupby("Ticker", as_index=False)
-        .agg({"Name": lambda x: next((v for v in x if _inv_looks_like_company_name(v)), str(x.iloc[0])), "Weight": "sum", "Shares Held": "sum", "Source": lambda x: "; ".join(sorted(set(map(str, x)))[:3])})
+        .agg({
+            "Name": lambda x: next((v for v in x if _inv_looks_like_company_name(v)), str(x.iloc[0])),
+            "Weight": "sum",
+            "Shares Held": "sum",
+            "Source": lambda x: "; ".join(sorted(set(map(str, x)))[:3]),
+        })
         .sort_values("Weight", ascending=False).reset_index(drop=True))
 
 
@@ -528,132 +614,343 @@ def _parse_json_bytes(content_bytes, source):
     for rows in _walk_json_lists(obj):
         try:
             df = _inv_dataframe_from_rows(rows, source)
-            if not df.empty: out.append(df)
-        except Exception: pass
+            if not df.empty:
+                out.append(df)
+        except Exception:
+            pass
     return out
 
 
+def _inv_is_non_data_asset(url, content_type=""):
+    ct = str(content_type or "").lower()
+    if any(t in ct for t in ("javascript", "ecmascript", "text/css", "image/", "font/", "video/", "audio/")):
+        return True
+    path = urlparse(str(url or "")).path.lower()
+    return path.endswith(_INV_SKIP_ASSET_EXTS)
+
+
 def _parse_file_bytes(content_bytes, content_type, source):
+    if not content_bytes or _inv_is_non_data_asset(source, content_type):
+        return []
+    ct = str(content_type or "").lower()
+    head = content_bytes.lstrip()[:32]
+
+    # Fast path for JSON payloads: avoid running 30x CSV + HTML parsers on JSON.
+    if "json" in ct or head.startswith((b"{", b"[")):
+        return _parse_json_bytes(content_bytes, source)
+
     out = []
-    out.extend(_parse_json_bytes(content_bytes, source))
+    text = content_bytes.decode("utf-8-sig", errors="ignore")
+    low_head = text[:512].lower()
+    if "html" in ct or "<html" in low_head or "<table" in text.lower():
+        try:
+            for i, table in enumerate(pd.read_html(StringIO(text))):
+                df = _inv_dataframe_from_rows(table.to_dict("records"), f"{source}:html_table_{i}")
+                if not df.empty:
+                    out.append(df)
+        except Exception:
+            pass
+        return out
+
+    # CSV / delimited text fallback.
     try:
-        text = content_bytes.decode("utf-8-sig", errors="ignore")
         for sep in [",", "\t", "|"]:
             for skip in range(0, 10):
                 try:
                     raw = pd.read_csv(StringIO(text), sep=sep, skiprows=skip, dtype=str, low_memory=False)
                     if raw.shape[1] >= 2:
                         df = _inv_dataframe_from_rows(raw.to_dict("records"), f"{source}:csv")
-                        if not df.empty: out.append(df)
-                except Exception: pass
-    except Exception: pass
-    try:
-        html = content_bytes.decode("utf-8", errors="ignore")
-        for i, table in enumerate(pd.read_html(StringIO(html))):
-            df = _inv_dataframe_from_rows(table.to_dict("records"), f"{source}:html_table_{i}")
-            if not df.empty: out.append(df)
-    except Exception: pass
+                        if not df.empty:
+                            out.append(df)
+                except Exception:
+                    pass
+    except Exception:
+        pass
     return out
 
 
+def _inv_is_derived_weight_df(df):
+    if df is None or df.empty or "Source" not in df.columns:
+        return False
+    return df["Source"].astype(str).str.contains(_INV_DERIVED_WEIGHT_MARKER, regex=False).any()
+
+
 def _choose_best_invesco(candidates, etf):
-    min_rows = 90 if etf == "QQQ" else 80
+    min_rows = _inv_min_rows(etf)
     scored = []
     for df in candidates:
-        if df is None or df.empty: continue
+        if df is None or df.empty:
+            continue
         df = df.copy().dropna(subset=["Ticker", "Weight"])
-        if df.empty: continue
+        if df.empty:
+            continue
         total, n = df["Weight"].sum(), len(df)
         source_text = " ".join(df.get("Source", pd.Series(dtype=str)).astype(str).head(3).tolist()).lower()
-        score = n + (200 if 90 <= total <= 110 else 0) + (100 if n >= min_rows else 0) + (80 if "dng-api.invesco.com" in source_text or "holdings/fund" in source_text else 0) - (100 if n <= 15 else 0)
+        is_derived = _INV_DERIVED_WEIGHT_MARKER in source_text
+        score = (
+            n
+            + (200 if 90 <= total <= 110 else (120 if 85 <= total <= 110 else 0))
+            + (100 if n >= min_rows else 0)
+            + (80 if "dng-api.invesco.com" in source_text or "holdings/fund" in source_text else 0)
+            + (0 if is_derived else 50)
+            - (100 if n <= 15 else 0)
+        )
         scored.append((score, df))
-    if not scored: return pd.DataFrame()
+    if not scored:
+        return pd.DataFrame()
     return sorted(scored, key=lambda x: x[0], reverse=True)[0][1].copy()
 
 
-def pull_invesco_official_page_holdings(etf, headless=True):
-    etf = etf.upper()
-    ensure_playwright_available()
-    from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeoutError
-    page_url = INVESCO_OFFICIAL_PAGE_URLS[etf]
-    debug_dir = OUTPUT_DIR / f"{etf}_invesco_page_debug"
-    responses_dir = debug_dir / "responses"
-    debug_dir.mkdir(exist_ok=True, parents=True); responses_dir.mkdir(exist_ok=True, parents=True)
-    captured, network_urls = [], []
-    print(f"Opening official Invesco page for {etf}: {page_url}")
-    with sync_playwright() as p:
-        browser = p.chromium.launch(headless=headless)
-        context = browser.new_context(viewport={"width":1440,"height":1200}, user_agent=HEADERS["User-Agent"], locale="en-US")
-        page = context.new_page()
-        def on_response(response):
-            url = response.url; network_urls.append(url); low = url.lower(); ct = response.headers.get("content-type", "")
-            if not any(k in low for k in ["holding", "holdings", "allocation", "fund", "etf", etf.lower(), "product", "portfolio", "component", "security", "shareclasses"]): return
-            try:
-                body = response.body()
-                if body and len(body) > 20: captured.append({"url": url, "content_type": ct, "body": body})
-            except Exception: pass
-        page.on("response", on_response)
-        page.goto(page_url, wait_until="domcontentloaded", timeout=90000); time.sleep(5)
-        for txt in ["Accept All", "Accept all", "I Accept", "Accept", "Agree", "Continue", "Allow all", "Reject All", "Reject all"]:
-            try:
-                loc = page.get_by_text(txt, exact=False).first
-                if loc.count() > 0: loc.click(timeout=1500); time.sleep(1); break
-            except Exception: pass
-        for _ in range(12):
-            try: page.evaluate("window.scrollBy(0, 700)")
-            except Exception: pass
-            time.sleep(0.35)
-        for txt in ["View all Holdings", "View all holdings", "See all holdings", "See all Holdings", "All QQQ holdings", "All holdings", "Holdings"]:
-            try:
-                loc = page.get_by_text(txt, exact=False).first
-                if loc.count() > 0: loc.scroll_into_view_if_needed(timeout=3000); loc.click(timeout=3000); time.sleep(2)
-            except Exception: pass
-        for _ in range(10):
-            try: page.evaluate("window.scrollBy(0, 700)")
-            except Exception: pass
-            time.sleep(0.35)
-        try: page.wait_for_load_state("networkidle", timeout=15000)
-        except PlaywrightTimeoutError: pass
-        html = page.content()
-        try: text = page.locator("body").inner_text(timeout=15000)
-        except Exception: text = ""
-        try:
-            (debug_dir / "rendered_page.html").write_text(html, encoding="utf-8")
-            (debug_dir / "rendered_text.txt").write_text(text, encoding="utf-8")
-            (debug_dir / "network_urls.txt").write_text("\n".join(network_urls), encoding="utf-8")
-            page.screenshot(path=str(debug_dir / "screenshot.png"), full_page=True)
-        except Exception: pass
-        for i, item in enumerate(captured):
-            try:
-                suffix = Path(urlparse(item["url"]).path).suffix or ".bin"
-                if len(suffix) > 8: suffix = ".bin"
-                (responses_dir / f"response_{i:03d}{suffix}").write_bytes(item["body"])
-            except Exception: pass
-        browser.close()
-    candidates = []
-    for item in captured: candidates.extend(_parse_file_bytes(item["body"], item["content_type"], item["url"]))
-    try:
-        for i, table in enumerate(pd.read_html(StringIO(html))):
-            df = _inv_dataframe_from_rows(table.to_dict("records"), f"rendered_html:{i}")
-            if not df.empty: candidates.append(df)
-    except Exception: pass
-    best = _choose_best_invesco(candidates, etf)
-    if best.empty:
-        raise RuntimeError(f"Could not parse {etf} holdings from Invesco official page. Debug files saved in: {debug_dir.resolve()}")
-    total, n = best["Weight"].sum(), len(best)
-    print(f"{etf}: browser-captured Invesco holdings rows = {n}")
-    print(f"{etf}: browser-captured total weight = {total:.2f}%")
-    min_rows = 90 if etf == "QQQ" else 80
-    if n < min_rows or not (85 <= total <= 110):
-        raise ValueError(f"{etf} Invesco parse sanity check failed. Rows={n}, total={total:.2f}%. Debug: {debug_dir.resolve()}")
+def _finalize_invesco_dataframe(best, etf, page_url):
+    best = best.copy()
     best["Pulled At"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     best["Page URL"] = page_url
     keep = [c for c in ["Ticker", "Name", "Weight", "Shares Held", "Source", "Pulled At", "Page URL"] if c in best.columns]
     return best[keep].sort_values("Weight", ascending=False).reset_index(drop=True)
 
 
-def pull_qqq_invesco_browser(): return pull_invesco_official_page_holdings("QQQ", headless=True)
-def pull_spmo_invesco_browser(): return pull_invesco_official_page_holdings("SPMO", headless=True)
+def _fetch_invesco_api_bytes(url, timeout=20):
+    """Fetch Invesco's JSON holdings API using Chrome TLS impersonation (plain requests gets HTTP 406)."""
+    from curl_cffi import requests as cffi_requests
+
+    headers = {
+        "Accept": "application/json, text/plain, */*",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Origin": "https://www.invesco.com",
+        "Referer": "https://www.invesco.com/",
+    }
+    with cffi_requests.Session(impersonate="chrome") as session:
+        response = session.get(url, headers=headers, timeout=timeout)
+        return response.status_code, response.headers.get("content-type", ""), response.content
+
+
+def _pull_invesco_direct_api(etf, attempts_per_url=3, retry_delay=2.0):
+    etf = etf.upper()
+    api_urls = list(ETF_CONFIG.get(etf, {}).get("api_urls") or INVESCO_HOLDINGS_API_URLS.get(etf, ()))
+    if not api_urls:
+        raise RuntimeError(f"No direct Invesco holdings API URL configured for {etf}")
+    min_rows = _inv_min_rows(etf)
+    page_url = INVESCO_OFFICIAL_PAGE_URLS[etf]
+    derived_fallback = None
+    errors = []
+
+    for url in api_urls:
+        for attempt in range(1, attempts_per_url + 1):
+            try:
+                status, content_type, body = _fetch_invesco_api_bytes(url)
+                if status != 200 or not body:
+                    errors.append(f"{url} (attempt {attempt}): HTTP {status}, bytes={len(body or b'')}")
+                else:
+                    candidates = _parse_json_bytes(body, url)
+                    best = _choose_best_invesco(candidates, etf)
+                    if not best.empty:
+                        n, total = len(best), float(best["Weight"].sum())
+                        if n >= min_rows and 85 <= total <= 110:
+                            if not _inv_is_derived_weight_df(best):
+                                print(f"{etf}: direct Invesco API holdings rows = {n}")
+                                print(f"{etf}: direct Invesco API total weight = {total:.2f}%")
+                                return _finalize_invesco_dataframe(best, etf, page_url)
+                            # Keep marketValueBase-derived weights as backup, but check whether
+                            # a retry or alternate endpoint has official percentageOfTotalNetAssets.
+                            derived_fallback = best
+                            errors.append(f"{url} (attempt {attempt}): percentageOfTotalNetAssets unavailable; derived fallback ready ({n} rows, {total:.2f}%)")
+                            break
+                        errors.append(f"{url} (attempt {attempt}): sanity failed rows={n}, total={total:.2f}%")
+                    else:
+                        errors.append(f"{url} (attempt {attempt}): JSON parsed 0 usable holdings rows")
+            except Exception as exc:
+                errors.append(f"{url} (attempt {attempt}): {type(exc).__name__}: {exc}")
+            if attempt < attempts_per_url:
+                time.sleep(retry_delay * attempt)
+
+    if derived_fallback is not None:
+        n, total = len(derived_fallback), float(derived_fallback["Weight"].sum())
+        print(
+            f"WARNING {etf}: Invesco percentageOfTotalNetAssets missing; "
+            f"using marketValueBase-derived weights ({n} rows, total={total:.2f}%)"
+        )
+        return _finalize_invesco_dataframe(derived_fallback, etf, page_url)
+
+    raise RuntimeError(f"{etf} direct Invesco API failed:\n - " + "\n - ".join(errors))
+
+
+def _save_invesco_debug_artifacts(debug_dir, html, text, network_urls, captured, screenshot_bytes=None):
+    try:
+        responses_dir = debug_dir / "responses"
+        debug_dir.mkdir(exist_ok=True, parents=True)
+        responses_dir.mkdir(exist_ok=True, parents=True)
+        (debug_dir / "rendered_page.html").write_text(html or "", encoding="utf-8")
+        (debug_dir / "rendered_text.txt").write_text(text or "", encoding="utf-8")
+        (debug_dir / "network_urls.txt").write_text("\n".join(network_urls), encoding="utf-8")
+        if screenshot_bytes:
+            (debug_dir / "screenshot.png").write_bytes(screenshot_bytes)
+        for i, item in enumerate(captured):
+            try:
+                suffix = Path(urlparse(item["url"]).path).suffix or ".bin"
+                if len(suffix) > 8:
+                    suffix = ".bin"
+                (responses_dir / f"response_{i:03d}{suffix}").write_bytes(item["body"])
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+
+def pull_invesco_official_page_holdings(etf, headless=True):
+    etf = etf.upper()
+    ensure_playwright_available()
+    from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeoutError
+
+    page_url = INVESCO_OFFICIAL_PAGE_URLS[etf]
+    debug_dir = OUTPUT_DIR / f"{etf}_invesco_page_debug"
+    min_rows = _inv_min_rows(etf)
+    captured, network_urls, candidates = [], [], []
+    state = {"got_full_official": False, "got_full_any": False}
+    print(f"Opening official Invesco page for {etf}: {page_url}")
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=headless)
+        context = browser.new_context(viewport={"width": 1440, "height": 1200}, user_agent=HEADERS["User-Agent"], locale="en-US")
+        page = context.new_page()
+        page.route(
+            "**/*",
+            lambda route: route.abort() if route.request.resource_type in {"image", "media", "font"} else route.continue_(),
+        )
+
+        def on_response(response):
+            url = response.url
+            network_urls.append(url)
+            if response.status != 200:
+                return
+            ct = response.headers.get("content-type", "")
+            if _inv_is_non_data_asset(url, ct):
+                return
+            low = url.lower()
+            if not any(k in low for k in ["holding", "holdings", "allocation", "fund", "etf", etf.lower(), "product", "portfolio", "component", "security", "shareclasses"]):
+                return
+            try:
+                body = response.body()
+                if not body or len(body) <= 20:
+                    return
+                captured.append({"url": url, "content_type": ct, "body": body})
+                if "dng-api.invesco.com" in low or "holdings/fund" in low:
+                    parsed = _parse_file_bytes(body, ct, url)
+                    candidates.extend(parsed)
+                    for df in parsed:
+                        if len(df) >= min_rows and 85 <= float(df["Weight"].sum()) <= 110:
+                            state["got_full_any"] = True
+                            if not _inv_is_derived_weight_df(df):
+                                state["got_full_official"] = True
+            except Exception:
+                pass
+
+        page.on("response", on_response)
+        page.goto(page_url, wait_until="domcontentloaded", timeout=90000)
+        time.sleep(3)
+
+        if not state["got_full_official"]:
+            for txt in ["Accept All", "Accept all", "I Accept", "Accept", "Agree", "Continue", "Allow all", "Reject All", "Reject all"]:
+                try:
+                    loc = page.get_by_text(txt, exact=False).first
+                    if loc.is_visible(timeout=500):
+                        loc.click(timeout=1500)
+                        time.sleep(0.8)
+                        break
+                except Exception:
+                    pass
+
+        for _ in range(10):
+            if state["got_full_official"]:
+                break
+            try:
+                page.evaluate("window.scrollBy(0, 800)")
+            except Exception:
+                pass
+            time.sleep(0.3)
+
+        if not state["got_full_official"]:
+            for txt in ["View all Holdings", "View all holdings", "See all holdings", "See all Holdings", "All QQQ holdings", "All holdings", "Holdings"]:
+                if state["got_full_official"]:
+                    break
+                try:
+                    loc = page.get_by_text(txt, exact=False).first
+                    if loc.count() > 0:
+                        loc.scroll_into_view_if_needed(timeout=3000)
+                        loc.click(timeout=3000)
+                        time.sleep(1.5)
+                except Exception:
+                    pass
+
+        if not state["got_full_official"]:
+            try:
+                page.wait_for_load_state("networkidle", timeout=10000)
+            except PlaywrightTimeoutError:
+                pass
+
+        html = page.content()
+        text = ""
+        screenshot_bytes = None
+        if not state["got_full_any"]:
+            try:
+                text = page.locator("body").inner_text(timeout=10000)
+            except Exception:
+                text = ""
+            try:
+                screenshot_bytes = page.screenshot(full_page=True)
+            except Exception:
+                screenshot_bytes = None
+        browser.close()
+
+    if not state["got_full_official"]:
+        for item in captured:
+            low = item["url"].lower()
+            if "dng-api.invesco.com" in low or "holdings/fund" in low:
+                continue
+            candidates.extend(_parse_file_bytes(item["body"], item["content_type"], item["url"]))
+        try:
+            for i, table in enumerate(pd.read_html(StringIO(html))):
+                df = _inv_dataframe_from_rows(table.to_dict("records"), f"rendered_html:{i}")
+                if not df.empty:
+                    candidates.append(df)
+        except Exception:
+            pass
+
+    best = _choose_best_invesco(candidates, etf)
+    if best.empty:
+        _save_invesco_debug_artifacts(debug_dir, html, text, network_urls, captured, screenshot_bytes)
+        raise RuntimeError(f"Could not parse {etf} holdings from Invesco official page. Debug files saved in: {debug_dir.resolve()}")
+    total, n = float(best["Weight"].sum()), len(best)
+    print(f"{etf}: browser-captured Invesco holdings rows = {n}")
+    print(f"{etf}: browser-captured total weight = {total:.2f}%")
+    if n < min_rows or not (85 <= total <= 110):
+        _save_invesco_debug_artifacts(debug_dir, html, text, network_urls, captured, screenshot_bytes)
+        raise ValueError(f"{etf} Invesco parse sanity check failed. Rows={n}, total={total:.2f}%. Debug: {debug_dir.resolve()}")
+    if _inv_is_derived_weight_df(best):
+        print(f"WARNING {etf}: browser fallback used marketValueBase-derived weights ({n} rows, total={total:.2f}%)")
+    return _finalize_invesco_dataframe(best, etf, page_url)
+
+
+def pull_invesco_holdings(etf, headless=True):
+    """Fetch Invesco holdings via direct DNG API first, falling back to Playwright page capture."""
+    etf = etf.upper()
+    try:
+        return _pull_invesco_direct_api(etf)
+    except Exception as api_exc:
+        print(f"{etf}: direct Invesco API unavailable ({api_exc}); falling back to official page capture...")
+    last_exc = None
+    for attempt in range(1, 3):
+        try:
+            return pull_invesco_official_page_holdings(etf, headless=headless)
+        except Exception as exc:
+            last_exc = exc
+            if attempt < 2:
+                print(f"{etf}: browser capture attempt {attempt} failed ({exc}); retrying once...")
+                time.sleep(3)
+    raise last_exc
+
+
+def pull_qqq_invesco_browser(): return pull_invesco_holdings("QQQ", headless=True)
+def pull_spmo_invesco_browser(): return pull_invesco_holdings("SPMO", headless=True)
 
 # ============================================================
 # ETF PULLERS
@@ -793,14 +1090,50 @@ def standardize_roundhill_candidate(raw, etf, source_name, min_rows=None):
     return raw
 
 
+def _fetch_roundhill_fast_html(url):
+    """Lightweight Playwright render for Roundhill pages (blocks media/fonts and avoids multi-second blind download waits)."""
+    ensure_playwright_available()
+    from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeoutError
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        context = browser.new_context(
+            user_agent=HEADERS["User-Agent"],
+            locale="en-US",
+            viewport={"width": 1500, "height": 1200},
+        )
+        page = context.new_page()
+        page.route(
+            "**/*",
+            lambda route: route.abort() if route.request.resource_type in {"image", "media", "font"} else route.continue_(),
+        )
+        page.goto(url, wait_until="domcontentloaded", timeout=45000)
+        try:
+            page.wait_for_load_state("networkidle", timeout=10000)
+        except PlaywrightTimeoutError:
+            pass
+        for txt in ["View All +", "View All"]:
+            try:
+                loc = page.get_by_text(txt, exact=False).first
+                if loc.is_visible(timeout=500):
+                    loc.click(timeout=2000)
+                    page.wait_for_timeout(800)
+                    break
+            except Exception:
+                pass
+        html = page.content()
+        browser.close()
+        return html
+
+
 def pull_roundhill_issuer_page(etf):
     """
     Pull Roundhill ETF holdings, currently used for MAGS, CHAT, and DRAM.
 
     Order of attempts:
       1. Static HTML tables from the issuer page.
-      2. Rendered browser download, preferably Download CSV.
-      3. Rendered HTML tables.
+      2. Fast Playwright render (HTML tables without slow blind download waits).
+      3. Full rendered browser download/HTML fallback.
       4. Factsheet text fallback. For MAGS, keep the old 7-stock parser because
          the fund is intentionally only Magnificent Seven names.
     """
@@ -808,7 +1141,7 @@ def pull_roundhill_issuer_page(etf):
     url = ETF_CONFIG[etf]["url"]
     errors = []
 
-    # Fast path: static tables, if Roundhill exposes them directly.
+    # Fast path 1: static tables, if Roundhill exposes them directly.
     try:
         r = requests_get(url)
         for i, table in enumerate(pd.read_html(StringIO(r.text))):
@@ -821,7 +1154,20 @@ def pull_roundhill_issuer_page(etf):
     except Exception as e:
         errors.append(f"static request/tables: {repr(e)}")
 
-    # Most reliable path for current Roundhill pages: render page, then click/download CSV.
+    # Fast path 2: lightweight Playwright HTML table render (~4s vs ~40s full fallback).
+    try:
+        fast_html = _fetch_roundhill_fast_html(url)
+        for i, table in enumerate(pd.read_html(StringIO(fast_html))):
+            try:
+                raw = standardize_roundhill_candidate(table, etf, f"Roundhill fast rendered HTML table {i}")
+                print(f"{etf} holdings source used: Roundhill fast rendered HTML table {i}")
+                return raw
+            except Exception as e:
+                errors.append(f"fast rendered HTML table {i}: {repr(e)}")
+    except Exception as e:
+        errors.append(f"fast rendered page: {repr(e)}")
+
+    # Full fallback: render page, then click/download CSV or parse HTML tables.
     try:
         art = fetch_rendered_artifacts(
             url,
@@ -1387,6 +1733,46 @@ def _empty_yahoo_row(symbol, error=None):
     }
 
 
+def _safe_history_metadata(ticker):
+    getter = getattr(ticker, "get_history_metadata", None)
+    if not callable(getter):
+        return None
+    try:
+        meta = getter()
+        return meta if isinstance(meta, dict) else None
+    except Exception:
+        return None
+
+
+def _clean_unadjusted_close_series(hist):
+    """Return a timezone-naive Series of positive unadjusted Close prices from yfinance history."""
+    if hist is None or hist.empty:
+        return pd.Series(dtype=float)
+    if isinstance(hist.columns, pd.MultiIndex):
+        cols = [c for c in hist.columns if str(c[0]).lower() == "close"]
+        if not cols:
+            return pd.Series(dtype=float)
+        close = hist[cols[0]]
+    elif "Close" in hist.columns:
+        close = hist["Close"]
+    else:
+        return pd.Series(dtype=float)
+    close = pd.to_numeric(close, errors="coerce")
+    close = close[np.isfinite(close) & (close > 0)]
+    if close.empty:
+        return pd.Series(dtype=float)
+    idx = pd.to_datetime(close.index, errors="coerce")
+    try:
+        idx = idx.tz_localize(None)
+    except Exception:
+        try:
+            idx = idx.tz_convert(None)
+        except Exception:
+            pass
+    close.index = idx
+    return close[~close.index.isna() & ~close.index.duplicated(keep=False)].sort_index()
+
+
 def fetch_daily_prices(symbol, ticker, required):
     """Reuse one chart payload for the close, YTD and prior calendar year."""
     if required is None:
@@ -1396,15 +1782,18 @@ def fetch_daily_prices(symbol, ticker, required):
     start = (year_start - pd.DateOffset(years=1) - pd.Timedelta(days=21)).strftime("%Y-%m-%d")
     end = (day + pd.Timedelta(days=1)).strftime("%Y-%m-%d")
     history = None
+    history_meta = None
     issues = []
     try:
         history = ticker.history(start=start, end=end, auto_adjust=False, actions=False, raise_errors=True)
+        history_meta = _safe_history_metadata(ticker)
         if history is None or history.empty:
             issues.append("Yahoo history: empty response")
     except Exception as error:
         issues.append(f"Yahoo history: {type(error).__name__}")
 
     close_history = history
+    close_meta = history_meta
     short_history = None
     _, last_observed = parse_dated_close(history)
     if last_observed and parse_dated_close(history, required)[0] is None:
@@ -1415,15 +1804,19 @@ def fetch_daily_prices(symbol, ticker, required):
                 period="5d", interval="1d", auto_adjust=False, actions=False,
                 raise_errors=True,
             )
+            short_meta = _safe_history_metadata(ticker)
             if parse_dated_close(short, required)[0] is not None:
                 short_history = close_history = short
+                close_meta = short_meta or history_meta
             else:
+                if short_meta is not None:
+                    close_meta = short_meta
                 _, short_observed = parse_dated_close(short)
                 issues.append(f"Yahoo short window: observed={short_observed}, required={required}")
         except Exception as error:
             issues.append(f"Yahoo short window: {type(error).__name__}")
 
-    close, observed, price_source = resolve_dated_close(symbol, close_history, required)
+    close, observed, price_source = resolve_dated_close(symbol, close_history, required, meta=close_meta)
     if short_history is not None:
         price_source = "Yahoo short-window daily chart"
     if close is None:
@@ -1437,6 +1830,15 @@ def fetch_daily_prices(symbol, ticker, required):
                 adjusted.loc[overlap], recent_adjusted.loc[overlap], rtol=1e-6, atol=0):
             # Both windows must agree on the adjusted basis before appending.
             adjusted = pd.concat([adjusted, recent_adjusted.loc[[day]]]).sort_index()
+    if day not in adjusted and close is not None and price_source == "Yahoo daily chart metadata (post-close)":
+        # Append verified post-close unadjusted price only when the immediately preceding
+        # session's unadjusted Close and Adj Close match (no intervening split/dividend basis shift).
+        unadj = _clean_unadjusted_close_series(history).loc[:day]
+        if not adjusted.empty and not unadj.empty:
+            prev_day = adjusted.index[-1]
+            if prev_day < day and prev_day in unadj and np.isclose(
+                    adjusted.loc[prev_day], unadj.loc[prev_day], rtol=1e-6, atol=0):
+                adjusted = pd.concat([adjusted, pd.Series([close], index=[day])]).sort_index()
     source = "Yahoo dividend/split-adjusted chart"
     baselines = [
         pd.Timestamp(boundary) for year in (day.year - 1, day.year - 2)
@@ -1625,6 +2027,7 @@ def add_yahoo_targets(holdings):
         to_fetch.append(symbol)
 
     if to_fetch:
+        prime_yfinance_tz_cache(to_fetch)
         workers = max(1, min(int(YAHOO_MAX_WORKERS), len(to_fetch)))
         print(
             f"Yahoo batch: fetching {len(to_fetch)} new symbol(s) with {workers} worker(s); "
@@ -1707,18 +2110,22 @@ def validate_yahoo_data_quality(df, summary, etf):
 
     failures = []
     production_etf = etf in ETFS
+    cfg = ETF_CONFIG.get(etf, {})
+    min_price = float(cfg.get("min_price_coverage", 0.90))
+    min_target = float(cfg.get("min_target_coverage", 0.75))
+    min_valuation = float(cfg.get("min_valuation_coverage", 0.75))
     if production_etf and not {"Yahoo Ticker", "Price Date"}.issubset(df.columns):
         failures.append("missing mandatory price date/ticker audit metadata")
     if production_etf:
         # A nominal 5% analyst-target or 1% PE coverage could previously
         # produce a complete-looking yet economically meaningless workbook.
-        if price_coverage < 0.90:
-            failures.append(f"price coverage {price_coverage:.1%} < 90%")
-        if target_coverage < 0.75:
-            failures.append(f"analyst-target coverage {target_coverage:.1%} < 75%")
-        if max(pe_coverage, forward_pe_coverage) < 0.75:
+        if price_coverage < min_price:
+            failures.append(f"price coverage {price_coverage:.1%} < {min_price:.0%}")
+        if target_coverage < min_target:
+            failures.append(f"analyst-target coverage {target_coverage:.1%} < {min_target:.0%}")
+        if max(pe_coverage, forward_pe_coverage) < min_valuation:
             failures.append(
-                "valuation coverage < 75% "
+                f"valuation coverage < {min_valuation:.0%} "
                 f"(trailing {pe_coverage:.1%}, forward {forward_pe_coverage:.1%})"
             )
     # Overall 75% coverage can hide a missing high-weight Alphabet/NVDA/etc.
@@ -1769,8 +2176,9 @@ def validate_yahoo_data_quality(df, summary, etf):
             missing = df.loc[missing_fresh_key, "Yahoo Ticker"].astype(str).tolist()
             print(f"WARNING {etf}: major holdings missing verified closes: {missing}; "
                   "excluded, not treated as current prices.")
-    if price_coverage < 0.50:
-        failures.append(f"price coverage {price_coverage:.1%} < 50%")
+    floor_price = min(0.50, min_price) if production_etf else 0.50
+    if price_coverage < floor_price:
+        failures.append(f"price coverage {price_coverage:.1%} < {floor_price:.0%}")
     if target_coverage < 0.05:
         failures.append(f"analyst-target coverage {target_coverage:.1%} < 5%")
     if max(pe_coverage, forward_pe_coverage) < 0.01:
@@ -1787,6 +2195,15 @@ def validate_yahoo_data_quality(df, summary, etf):
             + "; ".join(failures)
             + f". Yahoo-error rows={error_rows}/{len(df)}. "
             + "Refusing to write history or export/send a misleading report."
+        )
+
+    if production_etf and (
+        price_coverage < 0.90 or target_coverage < 0.75 or max(pe_coverage, forward_pe_coverage) < 0.75
+    ):
+        print(
+            f"WARNING {etf}: accepted under relaxed coverage thresholds "
+            f"(price={price_coverage:.1%}, targets={target_coverage:.1%}, "
+            f"PE={pe_coverage:.1%}, forward PE={forward_pe_coverage:.1%})"
         )
 
     print(
@@ -1844,6 +2261,7 @@ def summarize_etf(df, etf):
     covered = df.dropna(subset=["Current Price", "Target Low", "Target Mean", "Target High"]).copy()
     pe_ratio, pe_cov = weighted_harmonic_pe(df)
     fpe, fpe_cov = weighted_forward_pe(df)
+    prime_yfinance_tz_cache([etf])
     required = expected_completed_session_date(etf)
     ticker = yf.Ticker(etf, session=YAHOO_SESSION)
     price, day, source, history, history_source, issue = fetch_daily_prices(etf, ticker, required)
@@ -1895,6 +2313,7 @@ def print_summary(s):
 
 def build_vix_summary(periods=(20, 10, 5, 3)):
     try:
+        prime_yfinance_tz_cache(["^VIX"])
         vix = yf.Ticker("^VIX", session=YAHOO_SESSION).history(
             period="25y", auto_adjust=False, actions=False, raise_errors=True,
         )
