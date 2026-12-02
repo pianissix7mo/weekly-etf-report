@@ -8,12 +8,6 @@ on:
         type: boolean
         required: false
         default: false
-  schedule:
-    # Off-quarter-hour minute reduces GitHub Actions scheduler queue contention.
-    # For guaranteed punctuality, trigger workflow_dispatch from an external cron;
-    # this built-in schedule acts as an automatic deduplicated backup.
-    - cron: "17 16 * * 1-5"
-      timezone: "America/Toronto"
 
 # Share a serialization lock with the legacy manual workflow. Two runs may
 # otherwise try to push different versions of the binary PE history workbook.
