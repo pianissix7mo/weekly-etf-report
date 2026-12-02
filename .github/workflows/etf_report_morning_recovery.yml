@@ -3,11 +3,6 @@ name: ETF Analyst Report - Next Morning Recovery
 # After a failed trading-day production, retry after overnight provider updates.
 on:
   workflow_dispatch:
-  schedule:
-    # Off-peak minute and earlier hour so even multi-hour GitHub cron delays
-    # complete before the next trading session's 16:00 close.
-    - cron: "13 7 * * 2-6"
-      timezone: "America/Toronto"
 
 permissions:
   actions: write
