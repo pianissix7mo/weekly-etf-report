@@ -52,6 +52,12 @@ def looks_like_bad_row(text):
     return any(re.search(pattern, s) for pattern in bad_patterns)
 
 
+def _yahoo_base(code, yahoo_suffix):
+    """Yahoo pads Hong Kong codes to four digits (Bloomberg "100 HK" -> 0100.HK)."""
+    base = code.replace(".", "-").upper()
+    return base.zfill(4) if yahoo_suffix == ".HK" and base.isdigit() else base
+
+
 def _raw_to_yahoo_symbol(raw):
     s = "" if pd.isna(raw) else str(raw).strip()
     if not s or s.lower() in ["nan", "none", "-", "--"]:
@@ -62,7 +68,7 @@ def _raw_to_yahoo_symbol(raw):
     for suffix, yahoo_suffix in suffix_map.items():
         m = re.fullmatch(rf"([A-Z0-9.\-]+)\s+{suffix}", s, flags=re.I)
         if m:
-            return m.group(1).replace(".", "-").upper() + yahoo_suffix
+            return _yahoo_base(m.group(1), yahoo_suffix) + yahoo_suffix
 
     m = re.fullmatch(r"([0-9]+)\s+(KS|KP)", s, flags=re.I)
     if m:
@@ -75,7 +81,7 @@ def _raw_to_yahoo_symbol(raw):
         if prefix in exchange_prefix_map:
             if prefix == "KRX" and sym.isdigit():
                 sym = sym.zfill(6)
-            return sym.replace(".", "-").upper() + exchange_prefix_map[prefix]
+            return _yahoo_base(sym, exchange_prefix_map[prefix]) + exchange_prefix_map[prefix]
 
     # Strip Reuters-style exchange suffixes before interpreting a dot as a
     # share-class separator (AAPL.O -> AAPL, while BRK.B -> BRK-B).

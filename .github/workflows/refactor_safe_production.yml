@@ -8,6 +8,11 @@ on:
         type: boolean
         required: false
         default: false
+      retry_attempt:
+        description: "Internal: how many automatic retries preceded this run"
+        type: string
+        required: false
+        default: "0"
 
 # Share a serialization lock with the legacy manual workflow. Two runs may
 # otherwise try to push different versions of the binary PE history workbook.
@@ -72,6 +77,8 @@ jobs:
     needs: preflight-dedup
     if: needs.preflight-dedup.outputs.should_run == 'true'
     runs-on: ubuntu-latest
+    outputs:
+      safe_to_retry: ${{ steps.retry_gate.outputs.safe_to_retry }}
 
     steps:
       - name: Checkout main
@@ -100,6 +107,7 @@ jobs:
           python -m playwright install --with-deps chromium
 
       - name: Run regression tests
+        id: tests
         run: python -m pytest -q
 
       # One short, dated-close check prevents 15+ minutes of pointless
@@ -167,6 +175,7 @@ jobs:
           retention-days: 30
 
       - name: Send ETF report email
+        id: email
         env:
           SMTP_HOST: smtp.gmail.com
           SMTP_PORT: 465
@@ -176,4 +185,31 @@ jobs:
           EMAIL_TO: mofeiwang@hotmail.com,mofeiwang@yahoo.ca
         run: python send_etf_report_email.py
 
+      # Never retry once the email step has started (some recipients may already
+      # have the report) or when the code's own tests fail.
+      - name: Decide whether an automatic retry is safe
+        id: retry_gate
+        if: failure() && steps.email.outcome == 'skipped' && steps.tests.outcome != 'failure'
+        run: echo "safe_to_retry=true" >> "$GITHUB_OUTPUT"
 
+  # Issuer or Yahoo outages usually clear within the hour (e.g. the TECH.TO 404).
+  retry-after-failure:
+    needs: run-production
+    if: failure() && needs.run-production.outputs.safe_to_retry == 'true' && (inputs.retry_attempt == '0' || inputs.retry_attempt == '1')
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      actions: write
+    steps:
+      - name: Wait 30 minutes, then request another production run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RETRY_ATTEMPT: ${{ inputs.retry_attempt }}
+        run: |
+          set -euo pipefail
+          sleep 1800
+          gh api -X POST "repos/${GITHUB_REPOSITORY}/actions/workflows/refactor_safe_production.yml/dispatches" \
+            -f ref=main \
+            -f "inputs[skip_if_delivered]=true" \
+            -f "inputs[retry_attempt]=$((RETRY_ATTEMPT + 1))"
+          echo "Automatic retry $((RETRY_ATTEMPT + 1)) of 2 requested."

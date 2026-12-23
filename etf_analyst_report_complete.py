@@ -46,10 +46,13 @@ from etf_report.config import (
     ETFS,
     ETF_CONFIG,
     HEADERS,
+    HOLDINGS_WEIGHT_LIMITS,
     ID_COLS,
     INCLUDE_CASH_FUTURES_SWAPS,
     INVESCO_HOLDINGS_API_URLS,
     INVESCO_OFFICIAL_PAGE_URLS,
+    MAX_MISSING_QUOTE_WEIGHT,
+    MIN_REPORTED_COVERAGE,
     NAME_COLS,
     OUTPUT_DIR,
     PLAYWRIGHT_TIMEOUT_SECONDS,
@@ -65,6 +68,7 @@ from etf_report.errors import (
 )
 from etf_report.tickers import is_plausible_yahoo_symbol, looks_like_bad_row, map_name_to_yahoo, map_to_yahoo_symbol
 from etf_report.prices import (
+    describe_unverified_metadata,
     expected_completed_session_date,
     expected_us_close_date,
     fetch_dated_close,
@@ -72,6 +76,7 @@ from etf_report.prices import (
     parse_dated_close,
     prime_yfinance_tz_cache,
     resolve_dated_close,
+    us_session_on_or_before,
 )
 from etf_report.target_quality import (
     CORE_TARGET_TICKERS,
@@ -1486,12 +1491,13 @@ def pull_issuer_holdings(etf):
     elif etf == "XLK": raw = pull_ssga_xlk()
     else: raise ValueError(f"No ETF config found for {etf}")
     holdings = normalize_holdings(raw, etf)
-    if etf == "MAGS": sanity_check_weight_total(holdings, etf, low=90, high=120)
-    elif etf == "CHAT": sanity_check_weight_total(holdings, etf, low=85, high=115)
-    elif etf == "DRAM": sanity_check_weight_total(holdings, etf, low=90, high=110)
-    elif etf == "SMH": sanity_check_weight_total(holdings, etf, low=90, high=105)
-    elif etf in ["SOXX", "OEF"]: sanity_check_weight_total(holdings, etf, low=85, high=110)
-    elif etf in ["SPMO", "QQQ"]: sanity_check_weight_total(holdings, etf, low=85, high=110)
+    low, high = HOLDINGS_WEIGHT_LIMITS[etf]
+    sanity_check_weight_total(holdings, etf, low=low, high=high)
+    min_rows = int(ETF_CONFIG[etf].get("min_rows", 1))
+    if len(holdings) < min_rows:
+        raise SourceSchemaChangedError(
+            f"{etf}: only {len(holdings)} holdings parsed; expected at least {min_rows}."
+        )
     holdings["Source Note"] = f"Issuer-first: {ETF_CONFIG[etf]['issuer']}"
     print(f"{etf}: normalized holdings = {len(holdings)}")
     print(f"{etf}: total normalized weight = {holdings['Weight'].sum():.2f}%")
@@ -1531,7 +1537,9 @@ def get_ytd_return_from_yahoo(symbol, verified_price=None, verified_quote_date=N
     except Exception:
         today = pd.Timestamp.today()
 
-    year_start = pd.Timestamp(year=today.year, month=1, day=1)
+    # The quote's own year: on Jan 1 the latest close still belongs to last year.
+    year = pd.Timestamp(verified_quote_date).year if verified_quote_date else today.year
+    year_start = pd.Timestamp(year=year, month=1, day=1)
     history_start = year_start - pd.Timedelta(days=35)
     history_end = today + pd.Timedelta(days=1)
 
@@ -1821,6 +1829,7 @@ def fetch_daily_prices(symbol, ticker, required):
         price_source = "Yahoo short-window daily chart"
     if close is None:
         issues.append(f"close missing or date mismatch: observed={observed}, required={required}")
+        issues.append(describe_unverified_metadata(close_history, close_meta, required))
 
     adjusted = _clean_close_series(history, allow_close=False).loc[:day]
     if short_history is not None and day not in adjusted:
@@ -1860,7 +1869,9 @@ def verified_adjusted_return(symbol, history, end, prior_year=False):
     """Compute only from observed, same-provider completed-session candles."""
     if not end or history.empty:
         return None
-    year = pd.Timestamp.now(tz="America/Toronto").year - int(prior_year)
+    # Follow the session's year, not the wall clock, so runs between Jan 1 and
+    # the first session of the year still report the completed year.
+    year = pd.Timestamp(end).year - int(prior_year)
     start = expected_completed_session_date(symbol, now=f"{year-1}-12-31 23:00")
     if prior_year:
         end = expected_completed_session_date(symbol, now=f"{year}-12-31 23:00")
@@ -2152,7 +2163,7 @@ def validate_yahoo_data_quality(df, summary, etf):
     # Freshness is a weighted gate, not just a non-null price coverage check.
     # Before the fix, yesterday's NVDA price passed with 100% coverage.
     if "Yahoo Ticker" in df.columns and "Price Date" in df.columns:
-        required = df["Yahoo Ticker"].fillna("").astype(str).map(expected_completed_session_date)
+        required = df["Yahoo Ticker"].fillna("").astype(str).map(required_quote_date)
         checked_quotes = required.notna()
         as_of = df["Price Date"].fillna("").astype(str)
         stale = checked_quotes & (prices.notna() | as_of.ne("")) & (as_of != required)
@@ -2214,6 +2225,12 @@ def validate_yahoo_data_quality(df, summary, etf):
 
 
 
+def required_quote_date(ticker):
+    """Session a holding must be priced at; None for cash funds and unlisted codes."""
+    ticker = str(ticker or "").strip()
+    return expected_completed_session_date(ticker) if is_plausible_yahoo_symbol(ticker) else None
+
+
 def collect_missing_quote_warnings(all_details):
     """Audit missing prices without ever substituting an older close."""
     warnings = []
@@ -2222,7 +2239,7 @@ def collect_missing_quote_warnings(all_details):
             continue
         for _, row in details.iterrows():
             ticker = str(row.get("Yahoo Ticker") or "").strip()
-            required = expected_completed_session_date(ticker) if ticker else None
+            required = required_quote_date(ticker)
             if required is None:
                 continue
             value = safe_float_value(row.get("Current Price"))
@@ -2261,6 +2278,16 @@ def summarize_etf(df, etf):
     covered = df.dropna(subset=["Current Price", "Target Low", "Target Mean", "Target High"]).copy()
     pe_ratio, pe_cov = weighted_harmonic_pe(df)
     fpe, fpe_cov = weighted_forward_pe(df)
+    total_weight = df["Weight Decimal"].sum()
+    listed = df["Yahoo Ticker"].map(required_quote_date).notna()
+    missing_quote_weight = df.loc[listed & df["Current Price"].isna(), "Weight Decimal"].sum()
+
+    def covered_return(column):
+        """Weighted average over holdings that have the estimate (not zero-filled)."""
+        rows = covered.dropna(subset=[column])
+        weight = rows["Weight Decimal"].sum()
+        return rows[f"Weighted {column}"].sum() / weight if weight > 0 else None
+
     prime_yfinance_tz_cache([etf])
     required = expected_completed_session_date(etf)
     ticker = yf.Ticker(etf, session=YAHOO_SESSION)
@@ -2275,7 +2302,8 @@ def summarize_etf(df, etf):
         "ETF": etf,
         "Total Holdings Used": len(df),
         "Covered Holdings": len(covered),
-        "Total Weight Used": df["Weight Decimal"].sum(),
+        "Total Weight Used": total_weight,
+        "Missing Quote Weight": missing_quote_weight,
         "Covered Weight": covered["Weight Decimal"].sum(),
         "ETF YTD Return": ytd,
         "ETF Close": price,
@@ -2284,10 +2312,10 @@ def summarize_etf(df, etf):
         "ETF Close Retrieved UTC": retrieved,
         "ETF History Source": history_source,
         "ETF History End Session": history.index[-1].strftime("%Y-%m-%d") if not history.empty else None,
-        "Raw Worst Case Return": covered["Weighted Low Return"].sum(),
-        "Raw Mean Case Return": covered["Weighted Mean Return"].sum(),
-        "Raw Best Case Return": covered["Weighted High Return"].sum(),
-        "Raw Median Case Return": covered["Weighted Median Return"].sum(),
+        "Raw Worst Case Return": covered_return("Low Return"),
+        "Raw Mean Case Return": covered_return("Mean Return"),
+        "Raw Best Case Return": covered_return("High Return"),
+        "Raw Median Case Return": covered_return("Median Return"),
         "PE Ratio": pe_ratio,
         "PE Coverage Weight": pe_cov,
         "Forward PE": fpe,
@@ -2304,8 +2332,10 @@ def print_summary(s):
     if s.get("ETF YTD Return") is not None and pd.notna(s.get("ETF YTD Return")): print(f"ETF YTD return:      {s['ETF YTD Return']:.2%}")
     print(f"Weighted PE ratio:   {s['PE Ratio']:.2f}x, coverage {s['PE Coverage Weight']:.2%}" if s.get("PE Ratio") is not None and pd.notna(s.get("PE Ratio")) else "Weighted PE ratio:   unavailable")
     print(f"Weighted forward PE: {s['Forward PE']:.2f}x, coverage {s['Forward PE Coverage Weight']:.2%}" if s.get("Forward PE") is not None and pd.notna(s.get("Forward PE")) else "Weighted forward PE: unavailable")
-    print("\nRaw ETF impact, uncovered holdings treated as 0 contribution:")
-    print(f"Worst case:  {s['Raw Worst Case Return']:.2%}"); print(f"Mean case:   {s['Raw Mean Case Return']:.2%}"); print(f"Best case:   {s['Raw Best Case Return']:.2%}"); print(f"Median case: {s['Raw Median Case Return']:.2%}")
+    print("\nImplied ETF return, weighted over covered holdings only:")
+    for label, key in (("Worst", "Raw Worst Case Return"), ("Mean", "Raw Mean Case Return"),
+                       ("Best", "Raw Best Case Return"), ("Median", "Raw Median Case Return")):
+        print(f"{label} case: " + (f"{s[key]:.2%}" if s[key] is not None else "unavailable"))
 
 # ============================================================
 # FEAR/GREED + VIX
@@ -2383,19 +2413,39 @@ REPORT_PATH = OUTPUT_DIR / "ETF_analyst_report.xlsx"
 
 
 def get_report_years():
-    today = pd.Timestamp.now(tz="America/Toronto")
-    current_year = int(today.year)
+    current_year = pd.Timestamp(expected_us_close_date()).year
     return current_year - 1, current_year, current_year + 1
+
+
+def roll_history_to_sessions(old_df):
+    """Move rows saved on weekends/holidays to the session their closes belong to.
+
+    A row originally saved on that session wins over one rolled back onto it.
+    """
+    old_df = old_df.dropna(subset=["Date", "ETF"]).copy()
+    sessions = old_df["Date"].map(us_session_on_or_before)
+    rolled = sessions != old_df["Date"]
+    old_df["Date"] = sessions
+    return pd.concat([old_df[rolled], old_df[~rolled]]).drop_duplicates(["Date", "ETF"], keep="last")
+
+
+def pe_comparable(coverage, missing_quote_weight=None):
+    """Whether an ETF-level PE covers enough of the fund to compare across days."""
+    if coverage is not None and pd.notna(coverage) and coverage < MIN_REPORTED_COVERAGE:
+        return False
+    return not (missing_quote_weight is not None and pd.notna(missing_quote_weight)
+                and missing_quote_weight > MAX_MISSING_QUOTE_WEIGHT)
 
 
 def update_pe_history(summaries, history_path=None):
     history_path = Path(history_path) if history_path else PE_HISTORY_PATH
     history_path.parent.mkdir(parents=True, exist_ok=True)
-    today = pd.Timestamp.now(tz="America/Toronto").date()
+    # Key by market session, not run date, so holiday runs add no false observation.
+    session = pd.Timestamp(expected_us_close_date()).date()
 
     new_df = pd.DataFrame([
         {
-            "Date": today,
+            "Date": session,
             "ETF": s.get("ETF"),
             "PE Ratio": s.get("PE Ratio"),
             "Forward PE": s.get("Forward PE"),
@@ -2403,6 +2453,7 @@ def update_pe_history(summaries, history_path=None):
             "Forward PE coverage": s.get("Forward PE Coverage Weight"),
             "YTD": s.get("ETF YTD Return"),
             "Covered Weight": s.get("Covered Weight"),
+            "Missing Quote Weight": s.get("Missing Quote Weight"),
         }
         for s in summaries
     ])
@@ -2411,7 +2462,7 @@ def update_pe_history(summaries, history_path=None):
         try:
             old_df = pd.read_excel(history_path)
             old_df["Date"] = pd.to_datetime(old_df["Date"], errors="coerce").dt.date
-            combined = pd.concat([old_df, new_df], ignore_index=True)
+            combined = pd.concat([roll_history_to_sessions(old_df), new_df], ignore_index=True)
         except Exception as e:
             raise RuntimeError(
                 f"Could not read existing PE history at {history_path}. "
@@ -2461,23 +2512,35 @@ def build_excel_summary_rows(summary_df):
                 raise ReportIncompleteError(f"{etf}: ETF quote no longer matches the completed session")
         else:
             current_price = get_etf_current_price(etf)
-        worst_return = r.get("Raw Worst Case Return")
+        total_weight = safe_float_value(r.get("Total Weight Used")) or 1.0
+        covered_weight = safe_float_value(r.get("Covered Weight"))
+        returns_ok = covered_weight is None or covered_weight / total_weight >= MIN_REPORTED_COVERAGE
+
+        def shown_return(key):
+            return r.get(key) if returns_ok else None
+
+        def shown_pe(key, coverage_key):
+            coverage = safe_float_value(r.get(coverage_key))
+            coverage = coverage / total_weight if coverage is not None else None
+            return r.get(key) if pe_comparable(coverage, r.get("Missing Quote Weight")) else None
+
+        worst_return = shown_return("Raw Worst Case Return")
 
         rows.append({
             "ETF": etf,
             "reliable": r.get("Covered Weight"),
             "YTD": r.get("ETF YTD Return"),
-            "Average": r.get("Raw Mean Case Return"),
-            "Median": r.get("Raw Median Case Return"),
-            "WORST": r.get("Raw Worst Case Return"),
-            "BEST": r.get("Raw Best Case Return"),
+            "Average": shown_return("Raw Mean Case Return"),
+            "Median": shown_return("Raw Median Case Return"),
+            "WORST": worst_return,
+            "BEST": shown_return("Raw Best Case Return"),
             "Current pr": current_price,
             "worst price": current_price * (1 + worst_return)
             if current_price is not None and pd.notna(worst_return)
             else None,
-            "PE Ratio": r.get("PE Ratio"),
+            "PE Ratio": shown_pe("PE Ratio", "PE Coverage Weight"),
             "PE coverage": r.get("PE Coverage Weight"),
-            "Forward PE": r.get("Forward PE"),
+            "Forward PE": shown_pe("Forward PE", "Forward PE Coverage Weight"),
             "Forward PE coverage": r.get("Forward PE Coverage Weight"),
         })
 
@@ -2547,7 +2610,8 @@ def _build_forward_pe_dashboard_stats(hist_1y):
 
         coverage = None
         if "Forward PE coverage" in g.columns:
-            coverage_values = pd.to_numeric(g["Forward PE coverage"], errors="coerce").dropna()
+            coverage_values = pd.to_numeric(
+                g.loc[values.index, "Forward PE coverage"], errors="coerce").dropna()
             if not coverage_values.empty:
                 coverage = float(coverage_values.iloc[-1])
 
@@ -2559,6 +2623,9 @@ def _build_forward_pe_dashboard_stats(hist_1y):
             status = "Below 1Y Avg"
         else:
             status = "Near 1Y Avg"
+        if values.index[-1] != g.index[-1]:
+            # The newest run lacked coverage; do not present an older value as today's.
+            status = f"Last OK {pd.Timestamp(g.loc[values.index[-1], 'Date']):%Y-%m-%d}"
 
         rows.append({
             "ETF": str(etf),
@@ -2594,6 +2661,11 @@ def _write_summary_pe_history_data_and_charts(workbook, worksheet, writer, pe_hi
     hist = pe_history.copy()
     hist["Date"] = pd.to_datetime(hist["Date"], errors="coerce")
     hist = hist.dropna(subset=["Date", "ETF"])
+    for pe_col, coverage_col in (("PE Ratio", "PE coverage"), ("Forward PE", "Forward PE coverage")):
+        if coverage_col in hist.columns:
+            missing = hist.get("Missing Quote Weight", pd.Series(np.nan, index=hist.index))
+            usable = [pe_comparable(c, m) for c, m in zip(hist[coverage_col], missing)]
+            hist[pe_col] = pd.to_numeric(hist[pe_col], errors="coerce").where(usable)
 
     cutoff = pd.Timestamp.now(tz="America/Toronto").tz_localize(None) - pd.DateOffset(years=1)
     hist_1y = hist[hist["Date"] >= cutoff].copy()
@@ -2634,8 +2706,10 @@ def _write_summary_pe_history_data_and_charts(workbook, worksheet, writer, pe_hi
     for r, (_, row) in enumerate(hist_1y.iterrows(), start=1):
         data_ws.write_datetime(r, 0, pd.Timestamp(row["Date"]).to_pydatetime(), date_fmt)
         data_ws.write(r, 1, row.get("ETF", ""))
-        _write_number_or_dash(data_ws, r, 2, row.get("PE Ratio"), num_fmt, num_fmt)
-        _write_number_or_dash(data_ws, r, 3, row.get("Forward PE"), num_fmt, num_fmt)
+        for col, key in ((2, "PE Ratio"), (3, "Forward PE")):
+            # Leave gaps empty: Excel charts would plot a "-" text cell as zero.
+            if pd.notna(row.get(key)):
+                data_ws.write_number(r, col, float(row[key]), num_fmt)
         _write_number_or_dash(data_ws, r, 4, row.get("PE coverage"), pct_fmt, pct_fmt)
         _write_number_or_dash(data_ws, r, 5, row.get("Forward PE coverage"), pct_fmt, pct_fmt)
         _write_number_or_dash(data_ws, r, 6, row.get("YTD"), pct_fmt, pct_fmt)
@@ -3356,6 +3430,9 @@ def export_excel_report(all_details, summaries, output_path=None, report_date=No
             worksheet.write(1, 1,
                 f"PARTIAL DATA: {len(quote_warnings)} missing/invalid holding close(s). "
                 "Estimates exclude those holdings; see Data_Quality and Price_Audit.", section_fmt)
+        worksheet.write(2, 1,
+            f'Returns are weighted over covered holdings. "-" = coverage below {MIN_REPORTED_COVERAGE:.0%}, '
+            f"or for PE more than {MAX_MISSING_QUOTE_WEIGHT:.0%} of the fund missing a verified close.")
         worksheet.write(start_row, start_col, report_date, header_fmt)
         for offset, (_excel_col, label, _key, _fmt) in enumerate(summary_columns[1:], start=1):
             worksheet.write(start_row, start_col + offset, label, header_white_fmt)
@@ -3380,6 +3457,8 @@ def export_excel_report(all_details, summaries, output_path=None, report_date=No
             _write_number_or_dash(worksheet, r, 13, row["Forward PE coverage"], pct_fmt, normal_fmt)
 
         end_row = start_row + len(summary_rows)
+        # Excel ranks text above any number, so "-" would otherwise match ">= 30%".
+        worksheet.conditional_format(f"D5:H{end_row + 1}", {"type": "formula", "criteria": "=ISTEXT(D5)", "stop_if_true": True})
         worksheet.conditional_format(f"D5:H{end_row + 1}", {"type": "cell", "criteria": "<", "value": 0, "format": pct_red_fmt})
         worksheet.conditional_format(f"D5:H{end_row + 1}", {"type": "cell", "criteria": ">=", "value": 0.3, "format": pct_green_fill_fmt})
 
@@ -3519,15 +3598,29 @@ def export_excel_report(all_details, summaries, output_path=None, report_date=No
             last_data_row = last_excel_row - 1
 
             ws.write(total_row, 0, "TOTAL", total_text_fmt)
-            ws.write_formula(total_row, 1, f"=SUM(B{first_excel_row}:B{last_excel_row})", total_pct_fmt)
-            ws.write_formula(total_row, 2, f"=SUMPRODUCT(B{first_excel_row}:B{last_excel_row},C{first_excel_row}:C{last_excel_row})", total_pct_fmt)
-            ws.write_formula(total_row, 3, f"=SUMPRODUCT(B{first_excel_row}:B{last_excel_row},D{first_excel_row}:D{last_excel_row})", total_pct_fmt)
-            ws.write_formula(total_row, 4, f"=SUMPRODUCT(B{first_excel_row}:B{last_excel_row},E{first_excel_row}:E{last_excel_row})", total_pct_fmt)
-            ws.write_formula(total_row, 5, f"=SUMPRODUCT(B{first_excel_row}:B{last_excel_row},F{first_excel_row}:F{last_excel_row})", total_pct_fmt)
-            ws.write_formula(total_row, 6, f"=SUMPRODUCT(B{first_excel_row}:B{last_excel_row},G{first_excel_row}:G{last_excel_row})", total_pct_fmt)
+            # Cached results are written too: phone/email previews never recalculate.
+            weights = pd.to_numeric(detail["% of Portfolio"], errors="coerce").fillna(0.0)
+            weight_range = f"B{first_excel_row}:B{last_excel_row}"
+            ws.write_formula(total_row, 1, f"=SUM({weight_range})", total_pct_fmt, float(weights.sum()))
+            for col, key in ((2, "YTD"), (3, "Worst"), (4, "Average"), (5, "Median"), (6, "Best")):
+                letter = "ABCDEFG"[col]
+                value_range = f"{letter}{first_excel_row}:{letter}{last_excel_row}"
+                covered = f"SUMPRODUCT({weight_range},--ISNUMBER({value_range}))"
+                values = pd.to_numeric(detail[key], errors="coerce")
+                covered_weight = float(weights[values.notna()].sum())
+                enough = covered_weight > 0 and covered_weight >= MIN_REPORTED_COVERAGE * float(weights.sum())
+                ws.write_formula(
+                    total_row, col,
+                    f'=IFERROR(IF({covered}<{MIN_REPORTED_COVERAGE}*SUM({weight_range}),"-",'
+                    f'SUMPRODUCT({weight_range},{value_range})/{covered}),"-")',
+                    total_pct_fmt,
+                    float((weights * values).sum()) / covered_weight if enough else "-",
+                )
 
+            ws.conditional_format(f"C3:G{last_excel_row}", {"type": "formula", "criteria": "=ISTEXT(C3)", "stop_if_true": True})
             ws.conditional_format(f"C3:G{last_excel_row}", {"type": "cell", "criteria": "<", "value": 0, "format": pct_red_fmt})
             ws.conditional_format(f"C3:G{last_excel_row}", {"type": "cell", "criteria": ">=", "value": 0.3, "format": pct_green_fill_fmt})
+            ws.conditional_format(f"L3:N{last_excel_row}", {"type": "formula", "criteria": "=ISTEXT(L3)", "stop_if_true": True})
             ws.conditional_format(f"L3:N{last_excel_row}", {"type": "cell", "criteria": "<", "value": 0, "format": pct_red_fmt})
             ws.conditional_format(f"L3:N{last_excel_row}", {"type": "cell", "criteria": ">=", "value": 0.3, "format": pct_green_fill_fmt})
 

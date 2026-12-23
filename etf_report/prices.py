@@ -113,6 +113,11 @@ def prime_yfinance_tz_cache(symbols):
     return primed
 
 
+def us_session_on_or_before(day):
+    """Map a calendar date to its latest NYSE session (holidays/weekends roll back)."""
+    return _recent_sessions("XNYS", pd.Timestamp(day).date()).index[-1].date()
+
+
 def expected_us_close_date(now=None):
     """Backwards-compatible US session helper."""
     return expected_completed_session_date("NVDA", now=now)
@@ -185,11 +190,13 @@ def _extract_history_column(history, col_name):
 
 def parse_verified_metadata_close(symbol, history, meta, required):
     """Recover a verified post-close price from Yahoo chart metadata ONLY when:
-    1) `history` already has a candle dated `required` whose Close is NaN/missing
-       (e.g., Yahoo's KRX/TSE midnight rollover glitch where OHLCV exists with Close=null),
+    1) `history` has a candle dated `required` whose Close is NaN/missing (e.g., Yahoo's
+       KRX/TSE midnight rollover glitch where OHLCV exists with Close=null), or no candle
+       for `required` at all (yfinance drops rows whose OHLC are all null),
     2) `meta.symbol` matches `symbol`,
     3) `meta.regularMarketTime` is on `required` AND at/after the official exchange close,
-    4) `meta.regularMarketPrice` is positive and within the candle's [Low, High] range.
+    4) `meta.regularMarketPrice` is positive and within the candle's [Low, High] range,
+       or, without a candle, within the metadata's own mandatory day range.
     """
     if not required or not isinstance(meta, dict) or history is None or history.empty:
         return None, None, None
@@ -220,6 +227,13 @@ def parse_verified_metadata_close(symbol, history, meta, required):
         idx for idx in history.index
         if pd.Timestamp(idx).strftime("%Y-%m-%d") == required
     ]
+    if not matching_idx:
+        low, high = meta.get("regularMarketDayLow"), meta.get("regularMarketDayHigh")
+        if any(isinstance(x, bool) or not isinstance(x, (int, float)) for x in (low, high)):
+            return None, None, None
+        if not (0 < low <= high and low * (1 - 1e-6) <= price <= high * (1 + 1e-6)):
+            return None, None, None
+        return price, required, "Yahoo daily chart metadata (post-close)"
     if len(matching_idx) != 1:
         return None, None, None
     bar_idx = matching_idx[0]
@@ -240,6 +254,21 @@ def parse_verified_metadata_close(symbol, history, meta, required):
                 return None, None, None
 
     return price, required, "Yahoo daily chart metadata (post-close)"
+
+
+def describe_unverified_metadata(history, meta, required):
+    """One-line diagnostic for why chart metadata could not supply the close."""
+    if not isinstance(meta, dict):
+        return "chart metadata: unavailable"
+    try:
+        stamp = pd.Timestamp(meta.get("regularMarketTime"), unit="s", tz="UTC").isoformat()
+    except (TypeError, ValueError, OverflowError):
+        stamp = "invalid"
+    has_bar = history is not None and any(
+        pd.Timestamp(idx).strftime("%Y-%m-%d") == required for idx in history.index)
+    return (f"chart metadata rejected: time={stamp}, price={meta.get('regularMarketPrice')}, "
+            f"day range={meta.get('regularMarketDayLow')}-{meta.get('regularMarketDayHigh')}, "
+            f"candle={'present' if has_bar else 'absent'}")
 
 
 def resolve_dated_close(symbol, history, required, meta=None):

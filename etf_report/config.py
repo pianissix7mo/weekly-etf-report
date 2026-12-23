@@ -3,6 +3,13 @@ from pathlib import Path
 ETFS = ["SPMO", "OEF", "MAGS", "CHAT", "DRAM", "TECH.TO", "CHPS.TO", "SOXX", "SMH", "XLK", "QQQ"]
 OUTPUT_DIR = Path("etf_analyst_target_outputs")
 
+# Below this share of portfolio weight an ETF-level figure describes a different
+# basket, so the report shows "-" and the PE history excludes the observation.
+MIN_REPORTED_COVERAGE = 0.70
+# Harmonic PE is very sensitive to a few low-multiple holdings (e.g. SK Hynix in
+# CHAT), so a small block of missing closes already breaks comparability.
+MAX_MISSING_QUOTE_WEIGHT = 0.03
+
 YAHOO_MAX_WORKERS = 2
 YAHOO_RETRY_MISSING_GROWTH = False
 INCLUDE_CASH_FUTURES_SWAPS = False
@@ -78,8 +85,9 @@ ETF_CONFIG = {
             "https://evolveetfs.com/wp-content/uploads/holdings/TECH.csv",
             "https://evolveetfs.com/wp-content/uploads/holdings/TECH.CSV",
         ],
+        "min_rows": 5,
     },
-    "CHPS.TO": {"issuer": "Global X Canada", "url": "https://www.globalx.ca/product/chps"},
+    "CHPS.TO": {"issuer": "Global X Canada", "url": "https://www.globalx.ca/product/chps", "min_rows": 8},
     "SOXX": {
         "issuer": "iShares / BlackRock",
         "product_id": "239705",
@@ -105,7 +113,14 @@ ETF_CONFIG = {
             "https://www.vaneck.com/lu/en/investments/semiconductor-etf/portfolio/",
         ],
     },
-    "XLK": {"issuer": "State Street / SSGA", "url": "https://www.ssga.com/library-content/products/fund-data/etfs/us/holdings-daily-us-en-xlk.xlsx"},
+    "XLK": {"issuer": "State Street / SSGA", "url": "https://www.ssga.com/library-content/products/fund-data/etfs/us/holdings-daily-us-en-xlk.xlsx", "min_rows": 50},
+}
+
+# Accepted range for the summed holding weights (%) of each issuer feed.
+HOLDINGS_WEIGHT_LIMITS = {
+    "SPMO": (85, 110), "QQQ": (85, 110), "SOXX": (85, 110), "OEF": (85, 110),
+    "MAGS": (90, 120), "CHAT": (85, 115), "DRAM": (90, 110), "SMH": (90, 105),
+    "XLK": (90, 110), "TECH.TO": (90, 110), "CHPS.TO": (85, 110),
 }
 
 TICKER_COLS = ["Ticker", "Ticker Symbol", "Symbol", "Trading Symbol", "Holding Ticker", "Bloomberg Ticker", "Exchange Ticker"]

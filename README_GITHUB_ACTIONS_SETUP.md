@@ -480,3 +480,17 @@ The **ETF Live Data Audit (No Email)** runs for same-repository report-code
 pull requests and can be dispatched manually on a selected revision. It
 validates all required ETFs, writes a runner-local history workbook, and
 uploads the report on success. It does not commit history or send an email.
+
+## Coverage rules, history dates and automatic retry
+
+ETF-level target returns are weighted over covered holdings only. The report shows
+`-` when coverage is below `MIN_REPORTED_COVERAGE` (70%). PE figures also show `-`,
+and are left out of the PE charts and statistics, when more than
+`MAX_MISSING_QUOTE_WEIGHT` (3%) of the fund lacks a verified close. The raw values
+stay in `ETF_PE_history.xlsx` with their coverage columns.
+
+PE history is keyed by NYSE session, not run date. Rows saved earlier on weekends or
+holidays roll back to their session the next time the history is written.
+
+If production fails before the email step for a reason other than its own tests, it
+waits 30 minutes and dispatches itself again, at most twice per original run.
