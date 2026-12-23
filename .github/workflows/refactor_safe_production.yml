@@ -81,6 +81,18 @@ jobs:
       safe_to_retry: ${{ steps.retry_gate.outputs.safe_to_retry }}
 
     steps:
+      # Fail in seconds, not after a full build, when delivery is not configured.
+      - name: Check email secrets
+        id: secrets
+        env:
+          SMTP_USER: ${{ secrets.SMTP_USER }}
+          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+          EMAIL_TO: ${{ secrets.EMAIL_TO }}
+        run: |
+          for name in SMTP_USER SMTP_PASSWORD EMAIL_TO; do
+            [ -n "${!name}" ] || { echo "::error::Missing repository secret: $name"; exit 1; }
+          done
+
       - name: Checkout main
         uses: actions/checkout@v4
         with:
@@ -179,17 +191,16 @@ jobs:
         env:
           SMTP_HOST: smtp.gmail.com
           SMTP_PORT: 465
-          SMTP_USER: pianissix7mo@gmail.com
+          SMTP_USER: ${{ secrets.SMTP_USER }}
           SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
-          EMAIL_FROM: pianissix7mo@gmail.com
-          EMAIL_TO: mofeiwang@hotmail.com,mofeiwang@yahoo.ca
+          EMAIL_TO: ${{ secrets.EMAIL_TO }}
         run: python send_etf_report_email.py
 
       # Never retry once the email step has started (some recipients may already
       # have the report) or when the code's own tests fail.
       - name: Decide whether an automatic retry is safe
         id: retry_gate
-        if: failure() && steps.email.outcome == 'skipped' && steps.tests.outcome != 'failure'
+        if: failure() && steps.email.outcome == 'skipped' && steps.tests.outcome != 'failure' && steps.secrets.outcome == 'success'
         run: echo "safe_to_retry=true" >> "$GITHUB_OUTPUT"
 
   # Issuer or Yahoo outages usually clear within the hour (e.g. the TECH.TO 404).

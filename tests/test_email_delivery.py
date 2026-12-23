@@ -201,3 +201,14 @@ def test_partial_data_warning_in_email_and_manifest(report, smtp, monkeypatch):
     assert "[PARTIAL DATA]" in msg["Subject"]
     assert "SNDK" in msg.get_body(preferencelist=("plain",)).get_content()
     assert "excluded" in msg.get_body(preferencelist=("plain",)).get_content()
+
+
+def test_recipients_are_required_and_masked_in_actions_logs(report, smtp, monkeypatch, capsys):
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    emailer.send_email_with_attachment(report)
+    output = capsys.readouterr().out
+    for address in ("a@example.com", "b@example.com", "sender@example.com"):
+        assert output.index(f"::add-mask::{address}") <= output.index(address)
+    monkeypatch.delenv("EMAIL_TO")
+    with pytest.raises(RuntimeError, match="EMAIL_TO"):
+        emailer.send_email_with_attachment(report)

@@ -7,10 +7,10 @@ Required environment variables:
     SMTP_PORT       example: 465
     SMTP_USER       your sender email/login
     SMTP_PASSWORD   app password or SMTP password
+    EMAIL_TO        comma-separated recipients
 
 Optional environment variables:
     EMAIL_FROM      sender shown in email; defaults to SMTP_USER
-    EMAIL_TO        comma-separated recipients; defaults to the two addresses below
     REPORT_DIR      defaults to etf_analyst_target_outputs
 """
 
@@ -28,8 +28,6 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 from zipfile import ZipFile, BadZipFile
 from xml.etree import ElementTree as ET
-
-DEFAULT_RECIPIENTS = "mofeiwang@hotmail.com,mofeiwang@yahoo.ca"
 
 
 def env_required(name: str) -> str:
@@ -93,11 +91,15 @@ def send_email_with_attachment(report_path: Path, *, data: bytes | None = None,
     smtp_password = env_required("SMTP_PASSWORD")
 
     email_from = os.environ.get("EMAIL_FROM", smtp_user).strip() or smtp_user
-    email_to = os.environ.get("EMAIL_TO", DEFAULT_RECIPIENTS).strip() or DEFAULT_RECIPIENTS
+    email_to = env_required("EMAIL_TO")
     recipients = [x.strip() for x in email_to.split(",") if x.strip()]
     recipients = list(dict.fromkeys(recipients))
     if not recipients:
         raise RuntimeError("EMAIL_TO contains no recipients")
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        # GitHub masks only the whole EMAIL_TO secret; hide each address as well.
+        for address in {smtp_user, email_from, *recipients}:
+            print(f"::add-mask::{address}", flush=True)
 
     toronto_now = datetime.now(ZoneInfo("America/Toronto"))
     today = toronto_now.strftime("%Y-%m-%d")

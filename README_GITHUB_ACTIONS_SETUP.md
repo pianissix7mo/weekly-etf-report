@@ -245,13 +245,13 @@ SMTP_HOST       Example: smtp.gmail.com
 SMTP_PORT       Example: 465
 SMTP_USER       Sender email address
 SMTP_PASSWORD   App password or SMTP password
+EMAIL_TO        Comma-separated recipient emails
 ```
 
 Optional variables:
 
 ```text
 EMAIL_FROM      Sender shown in the email
-EMAIL_TO        Comma-separated recipient emails
 REPORT_DIR      Folder containing generated Excel reports
 ```
 
