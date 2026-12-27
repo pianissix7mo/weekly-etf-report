@@ -77,8 +77,6 @@ jobs:
     needs: preflight-dedup
     if: needs.preflight-dedup.outputs.should_run == 'true'
     runs-on: ubuntu-latest
-    outputs:
-      safe_to_retry: ${{ steps.retry_gate.outputs.safe_to_retry }}
 
     steps:
       # Fail in seconds, not after a full build, when delivery is not configured.
@@ -136,7 +134,30 @@ jobs:
         timeout-minutes: 45
         env:
           FMP_API_KEY: ${{ secrets.FMP_API_KEY }}
-        run: python -u etf_analyst_report_complete.py
+          OPENBLAS_NUM_THREADS: "1"
+          OMP_NUM_THREADS: "1"
+          MKL_NUM_THREADS: "1"
+        run: |
+          set -euo pipefail
+          # Keep a core and a quarter of RAM for the runner. Limit the
+          # entire process tree, including Playwright, where delegated.
+          quota=$(( 100 * ($(nproc) > 1 ? $(nproc) - 1 : 1) ))
+          scope=(systemd-run --user --scope --quiet -p MemoryMax=75% -p CPUQuota="$quota%")
+          if ! "${scope[@]}" true; then
+            echo "::warning::User cgroups unavailable; using nice and wall clock guard"
+            scope=()
+          fi
+          (
+            while sleep 60; do
+              echo "Report runner $(date -u) load=$(cut -d' ' -f1 /proc/loadavg)"
+              grep -E 'MemAvailable|SwapFree' /proc/meminfo
+              ps -eo comm,rss,pcpu --sort=-rss | head -8 || true
+            done
+          ) &
+          monitor=$!
+          trap 'kill "$monitor" 2>/dev/null || true' EXIT
+          # Exit before the Actions timeout so failure handling can run.
+          "${scope[@]}" timeout -k 20s 35m nice -n 10 python -u -X faulthandler etf_analyst_report_complete.py
 
       - name: Upload failure debug artifacts
         if: failure()
@@ -196,23 +217,51 @@ jobs:
           EMAIL_TO: ${{ secrets.EMAIL_TO }}
         run: python send_etf_report_email.py
 
-      # Never retry once the email step has started (some recipients may already
-      # have the report) or when the code's own tests fail.
-      - name: Decide whether an automatic retry is safe
-        id: retry_gate
-        if: failure() && steps.email.outcome == 'skipped' && steps.tests.outcome != 'failure' && steps.secrets.outcome == 'success'
-        run: echo "safe_to_retry=true" >> "$GITHUB_OUTPUT"
-
   # Issuer or Yahoo outages usually clear within the hour (e.g. the TECH.TO 404).
   retry-after-failure:
     needs: run-production
-    if: failure() && needs.run-production.outputs.safe_to_retry == 'true' && (inputs.retry_attempt == '0' || inputs.retry_attempt == '1')
+    if: failure() && !cancelled() && needs.run-production.result == 'failure' && (inputs.retry_attempt == '0' || inputs.retry_attempt == '1')
     runs-on: ubuntu-latest
     timeout-minutes: 40
     permissions:
       actions: write
     steps:
+      # A lost runner cannot set job outputs. Inspect this attempt from a
+      # fresh runner and fail closed if GitHub has incomplete delivery state.
+      - name: Check retry safety
+        id: guard
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/attempts/${GITHUB_RUN_ATTEMPT}/jobs" > jobs.json
+          if jq -e '
+            def result($name):
+              [.steps[] | select(.name == $name) | .conclusion]
+              | if length == 1 then .[0] else null end;
+            [.jobs[] | select(.name == "run-production")] |
+            length == 1 and (.[0] |
+              .conclusion == "failure" and
+              result("Check email secrets") == "success" and
+              result("Run regression tests") == "success" and
+              # On runner loss GitHub can leave the email conclusion null.
+              # Only allow that when both prerequisite steps were skipped.
+              ([.steps[] | select(.name == "Send ETF report email")] as $mail |
+               ($mail | length) == 1 and
+               ($mail[0].conclusion == "skipped" or
+                ($mail[0].conclusion == null and $mail[0].started_at == null and
+                 result("Generate validated ETF report") == "cancelled" and
+                 result("Commit main PE history (fail on conflict)") == "skipped" and
+                 result("Upload report artifact") == "skipped"))) and
+              (result("Generate validated ETF report") as $g |
+               (["success","failure","cancelled","skipped"] | index($g)) != null)
+            )' jobs.json; then
+            echo "safe=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "No retry: failed tests or unverified delivery state."
+          fi
       - name: Wait 30 minutes, then request another production run
+        if: steps.guard.outputs.safe == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           RETRY_ATTEMPT: ${{ inputs.retry_attempt }}
